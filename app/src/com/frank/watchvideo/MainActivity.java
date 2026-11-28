@@ -81,6 +81,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private MediaPlayer player;
     private boolean surfaceReady;
     private boolean prepared;
+    /** setDataSource of the current player is running on the media thread. */
+    private boolean opening;
     private boolean started;
     private boolean wantPlay = true;
     private boolean drawerOpen;
@@ -530,6 +532,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         store.setLastId(v.id);
         overlay.setTitle(v.title);
         overlay.setProgress(0, v.durationMs);
+        overlay.setPlaying(autoplay); // shows the intended state while opening; the button toggles it
         adapter.setCurrent(index);
         long saved = store.position(v.id);
         pendingSeekMs = (v.durationMs > 0 && saved > v.durationMs - 3_000) ? 0 : saved;
@@ -543,6 +546,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         player = mp;
         final int gen = openGen;
         final Uri uri = v.uri;
+        opening = true;
         media.execute(() -> {
             boolean ok;
             try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
@@ -556,6 +560,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final boolean opened = ok;
             ui.post(() -> {
                 if (gen != openGen || player != mp) return; // superseded; already handed to release
+                opening = false;
                 if (!opened) {
                     failOpen();
                     return;
@@ -614,18 +619,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void discardPlayer() {
         openGen++;
         final boolean wasPrepared = prepared;
+        final boolean wasOpening = opening;
         prepared = false;
+        opening = false;
         final MediaPlayer old = player;
         player = null;
         if (old == null) return;
+        if (wasOpening) {
+            // setDataSource may still be running on the media thread: the UI thread must not touch
+            // this player at all. The release is queued behind the open on the same single thread,
+            // so it runs only after setDataSource has returned; the open's own completion is ignored
+            // (openGen changed) and an unprepared player never calls back or makes sound.
+            media.execute(old::release);
+            return;
+        }
         old.setOnPreparedListener(null);
         old.setOnCompletionListener(null);
         old.setOnErrorListener(null);
         old.setOnSeekCompleteListener(null);
         old.setOnVideoSizeChangedListener(null);
-        // Only a prepared player makes sound. An unprepared one may still be inside
-        // setDataSource on the media thread, and MediaPlayer must not be driven from two threads.
-        if (wasPrepared) old.setVolume(0f, 0f);
+        if (wasPrepared) old.setVolume(0f, 0f); // only a prepared player makes sound
         media.execute(old::release);
     }
 
@@ -774,6 +787,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public void onTogglePlay() {
+        if (player != null && !prepared) {
+            // still opening: the button toggles whether it starts once ready
+            wantPlay = !wantPlay;
+            overlay.setPlaying(wantPlay);
+            return;
+        }
         if (isPlaying()) pause(); else play();
     }
 

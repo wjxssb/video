@@ -22,10 +22,22 @@ check() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $
 # A fresh test folder on the watch, created exclusively: mkdir fails if the name exists, so an
 # existing folder is never used, emptied or removed. 128 random bits make a collision unrealistic;
 # on one, another name is tried. Only a folder this run created is ever deleted.
+# The folder gets an owner file with a random token right after mkdir. If the reply is lost, the
+# folder is looked up again and adopted only when its token is ours; otherwise its exact path is
+# reported for manual cleanup instead of silently trying another name.
 D=""
 for i in 1 2 3 4 5; do
-  cand=/sdcard/Download/wt-recovery-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-  [ "$(on "mkdir '$cand' 2>/dev/null && echo MADE")" = MADE ] && { D=$cand; break; }
+  token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  cand=/sdcard/Download/wt-recovery-$token
+  res=$(on "mkdir '$cand' 2>/dev/null && echo '$token' > '$cand/.test-owner' && echo MADE || echo USED")
+  if [ -z "$res" ]; then
+    [ "$(on "cat '$cand/.test-owner' 2>/dev/null")" = "$token" ] && res=MADE
+  fi
+  case $res in
+    MADE) D=$cand; on "rm -f '$D/.test-owner'"; break ;;
+    USED) continue ;;
+    *) echo "connection lost while creating $cand; if it exists on the watch it can be deleted"; exit 1 ;;
+  esac
 done
 [ -n "$D" ] || { echo "cannot create a fresh test folder on the watch"; exit 1; }
 f="$T/plain test.mp4"
