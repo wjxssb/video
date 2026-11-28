@@ -284,13 +284,20 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   #    .owner 标记。传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个传输。
   for n in 1 2 3 4 5 6 7 8; do
     stage="${final%/*}/.watch-transfer.$RUNID.$RANDOM$RANDOM"
-    res=$(adbw shell "if mkdir $(rq "$stage") 2>/dev/null; then printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$stage/.owner") && echo MADE; else echo USED; fi" </dev/null 2>/dev/null | tr -d '\r')
+    res=$(adbw shell "if mkdir $(rq "$stage") 2>/dev/null; then if printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$stage/.owner"); then echo MADE; else rmdir $(rq "$stage") 2>/dev/null && echo NOMARK_REMOVED || echo NOMARK; fi; else echo USED; fi" </dev/null 2>/dev/null | tr -d '\r')
     # 确认已存在（USED）的名字不归本次运行，绝不记入清理清单；
     # 只记录创建成功的，以及回复丢失、可能已由本次创建的
     [ "$res" = USED ] || STAGES_TRIED+=("$stage")
     [ "$res" = USED ] || break
   done
   if [ "$res" != MADE ]; then
+    case $res in
+      NOMARK_REMOVED)
+        # 刚建的目录写不进标记：在同一条命令里立即删掉了这个本次刚建、仍为空的目录
+        warn "  手表上无法写入暂存目录的标记文件（存储已满？），本文件未传输"; return 1 ;;
+      NOMARK)
+        warn "  手表上新建的暂存目录 $stage 写不进标记文件，也没能删除；它是本次建的空目录，可在手表上删除"; return 1 ;;
+    esac
     if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
     warn "  无法在手表上创建暂存目录"; return 1
   fi

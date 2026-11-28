@@ -692,7 +692,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             wantPlay = true; // still opening; onPrepared starts it
             return;
         }
-        if (audio.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+        if (audio.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            // e.g. during a call: stay paused and show it
+            wantPlay = false;
+            overlay.setPlaying(false);
+            return;
+        }
         ui.removeCallbacks(drawerAfterEnd);
         if (!noisyRegistered) {
             registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
