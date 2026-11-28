@@ -21,6 +21,7 @@ TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_STAGE="" CUR_RESERVE
 RUNID="$(date +%s)-$$-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 PLACEHOLDER="watch-transfer reservation $RUNID"
 STAGES_TRIED=()
+RESERVED_TRIED=()
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 
 say()  { printf '%s\n' "$*"; }
@@ -270,7 +271,7 @@ name_taken() { # 远端路径 → 打印 yes / no
 # （例如手表已断开）逐个列出确切路径，方便之后手动删除。
 cleanup_run_leftovers() {
   [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
-  [ ${#STAGES_TRIED[@]} -gt 0 ] || return 0
+  [ ${#STAGES_TRIED[@]} -gt 0 ] || [ ${#RESERVED_TRIED[@]} -gt 0 ] || return 0
   local d state
   local -a unsure=()
   for d in "${STAGES_TRIED[@]}"; do
@@ -279,8 +280,16 @@ cleanup_run_leftovers() {
     [ "$state" = GONE ] || unsure+=("$d")
   done
   STAGES_TRIED=()
+  # 目标名上的占位：本次的占位（内容是本次标记）收回；无法确认的列出来。
+  # 已被正式视频替换或属于别人的文件，内容不是本次标记，不会被动，也不会列出。
+  for d in "${RESERVED_TRIED[@]}"; do
+    reclaim_placeholder "$d" >/dev/null
+    state=$(adbw shell "f=$(rq "$d"); if [ -f \"\$f\" ] && [ \$(stat -c %s \"\$f\") -lt 200 ] && [ \"\$(cat \"\$f\")\" = $(rq "$PLACEHOLDER") ]; then echo OURS; else echo CLEAR; fi" 2>/dev/null | tr -d '\r')
+    [ "$state" = CLEAR ] || unsure+=("$d（目标名上可能留有本次的占位文件，内容为一行 watch-transfer reservation …）")
+  done
+  RESERVED_TRIED=()
   if [ ${#unsure[@]} -gt 0 ]; then
-    warn "以下是本次运行使用过的暂存目录名，但未能确认已删除（手表可能已断开，或无法证明归属）。请在手表上查看，确认只是传输临时数据后再删除："
+    warn "以下是本次运行使用过的暂存目录或占位名，但未能确认已清理（手表可能已断开，或无法证明归属）。请在手表上查看，确认只是传输临时数据后再删除："
     for d in "${unsure[@]}"; do printf '  %s\n' "$d" >&2; done
   fi
 }
@@ -350,6 +359,7 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   #    再把暂存文件改名替换的只是自己的占位；任何先存在的文件、别的程序或另一个传输
   #    建的同名文件都不会被替换。
   CUR_RESERVED=$final
+  RESERVED_TRIED+=("$final") # 回复可能丢失：退出时再确认一次这个名字上有没有留下本次的占位
   res=$(adbw shell "f=$(rq "$final"); if ( set -C; printf '%s\n' $(rq "$PLACEHOLDER") > \"\$f\" ) 2>/dev/null; then echo RESERVED; elif [ -e \"\$f\" ]; then echo EXISTS; else echo REFUSED; fi" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != RESERVED ]; then
     if [ -z "$res" ] && ! device_ready; then CUR_STAGE=""; CUR_RESERVED=""; warn "  手表连接中断，本文件未完成"; return 3; fi

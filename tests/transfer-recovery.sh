@@ -96,6 +96,14 @@ check "real run leaves no staging dir" '[ "$(on "ls -a $D | grep -c watch-transf
 # 4d) a real run leaves no media-index row for its (deleted) staging directory
 check "no index row for staging dirs" '! on "content query --uri content://media/external/file --projection _data --where \"_data LIKE '"'"'%${D#/sdcard}/.watch-transfer.%'"'"'\"" | grep -q "watch-transfer\.[0-9]"'
 
+# 4e) exit cleanup reclaims a placeholder of this run left at a destination name (lost reply),
+#     leaves a foreign file at another recorded name untouched, and lists nothing when all is clear
+on "printf '%s\n' 'watch-transfer reservation run-4e' > '$D/lost-reply.mp4'; echo foreign > '$D/foreign.mp4'"
+out=$(fn run-4e 'RESERVED_TRIED=("$DEST/lost-reply.mp4" "$DEST/foreign.mp4"); cleanup_run_leftovers' 2>&1)
+check "exit cleanup reclaims own placeholder" '[ "$(on "ls \"$D\" | grep -c \"^lost-reply.mp4$\"")" = 0 ]'
+check "exit cleanup leaves foreign file" '[ "$(on "cat \"$D/foreign.mp4\"")" = foreign ] && [ -z "$out" ]'
+on "rm -f '$D/foreign.mp4'"
+
 # 4c) --dry-run is read-only: even this run's own placeholder marker is left in place
 on "printf '%s\n' 'watch-transfer reservation run-4c' > '$D/dry.mp4'"
 fn run-4c 'DRY=1; name_taken "$DEST/dry.mp4"' >/dev/null
