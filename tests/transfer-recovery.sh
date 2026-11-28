@@ -29,13 +29,14 @@ D=""
 for i in 1 2 3 4 5; do
   token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   cand=/sdcard/Download/wt-recovery-$token
-  res=$(on "mkdir '$cand' 2>/dev/null && echo '$token' > '$cand/.test-owner' && echo MADE || echo USED")
+  res=$(on "if mkdir '$cand' 2>/dev/null; then echo '$token' > '$cand/.test-owner' && echo MADE || echo NOMARK; else echo USED; fi")
   if [ -z "$res" ]; then
     [ "$(on "cat '$cand/.test-owner' 2>/dev/null")" = "$token" ] && res=MADE
   fi
   case $res in
     MADE) D=$cand; on "rm -f '$D/.test-owner'"; break ;;
     USED) continue ;;
+    NOMARK) echo "created $cand but could not write its owner file; it is empty and can be deleted"; exit 1 ;;
     *) echo "connection lost while creating $cand; if it exists on the watch it can be deleted"; exit 1 ;;
   esac
 done

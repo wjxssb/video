@@ -542,6 +542,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         // Tearing down a running decoder and opening a file through MediaStore each block for
         // hundreds of milliseconds, so both happen on the media thread, never on the UI thread.
         discardPlayer();
+        // nothing plays while the new video opens: give back focus and the noisy receiver now;
+        // play() takes them again only when playback really starts
+        abandonFocus();
         final MediaPlayer mp = newPlayer();
         player = mp;
         final int gen = openGen;
