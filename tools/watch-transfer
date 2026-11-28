@@ -180,13 +180,17 @@ cache_path() { # 源文件 输出文件名 处理方式(transcode|remux) → 打
   printf '%s\n' "$out"
 }
 
-same_on_watch() { # 本地文件 手表文件：大小相同时再比 SHA-256（只读，不改动任何文件）
+# 本地文件 手表文件：大小相同时再比 SHA-256（只读，不改动任何文件）
+# 返回 0 内容相同 / 1 不同（或手表上没有）/ 3 断线、无法判断——绝不能把“无法判断”当成“不同”
+same_on_watch() {
   local lsize rsize rsha
   lsize=$(stat -c %s -- "$1") || return 1
-  rsize=$(adbw shell "stat -c %s $(rq "$2")" </dev/null 2>/dev/null | tr -d '\r')
+  rsize=$(adbw shell "stat -c %s $(rq "$2")" 2>/dev/null | tr -d '\r')
+  if [ -z "$rsize" ]; then device_ready || return 3; return 1; fi
   [ "$rsize" = "$lsize" ] || return 1
   rsha=$(remote_sha "$2")
-  [ -n "$rsha" ] && [ "$rsha" = "$(local_sha "$1")" ]
+  if [ -z "$rsha" ]; then device_ready || return 3; return 1; fi
+  [ "$rsha" = "$(local_sha "$1")" ]
 }
 
 # 摘要都从标准输入计算：sha256sum 遇到含反斜杠或换行的文件名会在输出前加 \，
@@ -499,11 +503,16 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
   fi
   if [ "$ONLINE" -eq 1 ]; then
     exists=$(name_taken "$DEST/$final")
-    if [ "$exists" = yes ] && [ "$DRY" -eq 0 ] && same_on_watch "$work" "$DEST/$final"; then
-      # 内容完全相同（例如上次放入后在收录时断线）：不重传，只确认媒体库已收录
-      say "  手表上已有内容相同的文件，确认媒体库收录"
-      media_index "$DEST/$final" || return $?
-      return 0
+    if [ -z "$exists" ]; then device_ready || return 3; fi
+    if [ "$exists" = yes ] && [ "$DRY" -eq 0 ]; then
+      same_on_watch "$work" "$DEST/$final"; local same=$?
+      [ "$same" -eq 3 ] && return 3 # 断线：交给重连重试，绝不当成“已有不同文件”而跳过
+      if [ "$same" -eq 0 ]; then
+        # 内容完全相同（例如上次放入后在收录时断线）：不重传，只确认媒体库已收录
+        say "  手表上已有内容相同的文件，确认媒体库收录"
+        media_index "$DEST/$final" || return $?
+        return 0
+      fi
     fi
     stem=${final%.*}; ext=${final##*.}
     if [ "$RENAME" -eq 1 ] && [ "$DRY" -eq 0 ]; then
@@ -511,7 +520,9 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
       # 相同的（重试时），不论编号是几、中间是否有空号，都只补做收录，不再另存
       while IFS= read -r cand; do
         [ -n "$cand" ] || continue
-        if same_on_watch "$work" "$DEST/$cand"; then
+        same_on_watch "$work" "$DEST/$cand"; local same=$?
+        [ "$same" -eq 3 ] && return 3
+        if [ "$same" -eq 0 ]; then
           say "  手表上已有内容相同的 $cand，确认媒体库收录"
           media_index "$DEST/$cand" || return $?
           return 0
