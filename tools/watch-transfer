@@ -172,6 +172,15 @@ cache_path() { # 源文件 输出文件名 → 打印缓存路径
   printf '%s\n' "$out"
 }
 
+same_on_watch() { # 本地文件 手表文件：大小相同时再比 SHA-256（只读，不改动任何文件）
+  local lsize rsize rsha
+  lsize=$(stat -c %s -- "$1") || return 1
+  rsize=$(adbw shell "stat -c %s $(rq "$2")" </dev/null 2>/dev/null | tr -d '\r')
+  [ "$rsize" = "$lsize" ] || return 1
+  rsha=$(adbw shell "sha256sum $(rq "$2")" </dev/null 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
+  [ -n "$rsha" ] && [ "$rsha" = "$(sha256sum -- "$1" | cut -d' ' -f1)" ]
+}
+
 transcode_ok() { # 转码副本有视频流且符合手表解码上限（会设置 reason）
   reason=""
   probe "$1" || return 1
@@ -358,6 +367,12 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
   fi
   if [ "$ONLINE" -eq 1 ]; then
     exists=$(remote_exists "$DEST/$final")
+    if [ "$exists" = yes ] && [ "$DRY" -eq 0 ] && same_on_watch "$work" "$DEST/$final"; then
+      # 内容完全相同（例如上次放入后在收录时断线）：不重传，只确认媒体库已收录
+      say "  手表上已有内容相同的文件，确认媒体库收录"
+      media_index "$DEST/$final" || return $?
+      return 0
+    fi
     if [ "$exists" = yes ]; then
       if [ "$RENAME" -eq 1 ]; then
         stem=${final%.*}; ext=${final##*.}

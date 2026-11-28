@@ -262,7 +262,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void openDrawer() {
-        if (drawerOpen || videos.isEmpty() || !started) return;
+        // checked when it runs, not only when scheduled: the lock may be set in between
+        if (drawerOpen || videos.isEmpty() || !started || overlay.isLocked()) return;
         drawerOpen = true;
         setBackClosesDrawer(true);
         overlay.setControlsShown(false);
@@ -596,6 +597,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void failOpen() {
         discardPlayer();
         wantPlay = false;
+        abandonFocus(); // focus and the noisy receiver may still be held from the previous video
         overlay.setPlaying(false);
         overlay.showBubble("无法打开此视频", 0);
     }
