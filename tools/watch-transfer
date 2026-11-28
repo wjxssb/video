@@ -245,9 +245,9 @@ reclaim_placeholder() { # 远端路径
   adbw shell "f=$(rq "$1"); if [ -f \"\$f\" ] && [ \$(stat -c %s \"\$f\") -lt 200 ] && [ \"\$(cat \"\$f\")\" = $(rq "$PLACEHOLDER") ]; then rm -f \"\$f\" && echo RECLAIMED; fi" </dev/null 2>/dev/null | tr -d '\r'
 }
 
-# 名字被占用？先收回本次运行在断线中留下的占位，再判断。
+# 名字被占用？先收回本次运行在断线中留下的占位，再判断。--dry-run 时只读，不收回任何东西。
 name_taken() { # 远端路径 → 打印 yes / no
-  reclaim_placeholder "$1" >/dev/null
+  [ "$DRY" -eq 1 ] || reclaim_placeholder "$1" >/dev/null
   remote_exists "$1"
 }
 
@@ -269,8 +269,10 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   #    .owner 标记。传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个传输。
   for n in 1 2 3 4 5 6 7 8; do
     stage="${final%/*}/.watch-transfer.$RUNID.$RANDOM$RANDOM"
-    STAGES_TRIED+=("$stage")
     res=$(adbw shell "if mkdir $(rq "$stage") 2>/dev/null; then printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$stage/.owner") && echo MADE; else echo USED; fi" </dev/null 2>/dev/null | tr -d '\r')
+    # 确认已存在（USED）的名字不归本次运行，绝不记入清理清单；
+    # 只记录创建成功的，以及回复丢失、可能已由本次创建的
+    [ "$res" = USED ] || STAGES_TRIED+=("$stage")
     [ "$res" = USED ] || break
   done
   if [ "$res" != MADE ]; then
