@@ -360,6 +360,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             adapter.setCurrent(index);
         } else {
             current = -1; // the playing video is gone; nothing may be saved under the old index
+            pause();      // the replacement opens paused: give back audio focus and the receiver
             openVideo(0, false);
         }
     };

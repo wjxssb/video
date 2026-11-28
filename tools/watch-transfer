@@ -166,10 +166,11 @@ remux() { # 源文件 输出：只换封装，音视频数据逐包复制；核�
 
 # 缓存副本按源文件身份（真实路径、大小、修改时间）放进各自的子目录：同名的不同视频不会互相
 # 覆盖，源文件改动后自动重做，缓存目录里的文件被当作输入时也绝不会被覆盖。
-cache_path() { # 源文件 输出文件名 → 打印缓存路径
+cache_path() { # 源文件 输出文件名 处理方式(transcode|remux) → 打印缓存路径
+  # 处理方式也是缓存键的一部分：转码副本和重新封装副本绝不会共用同一个位置
   local real key dir out
   real=$(realpath -e -- "$1") || return 1
-  key=$(printf '%s\n%s\n%s' "$real" "$(stat -c %s -- "$real")" "$(stat -c %Y -- "$real")" | sha256sum | cut -c1-16)
+  key=$(printf '%s\n%s\n%s\n%s' "$3" "$real" "$(stat -c %s -- "$real")" "$(stat -c %Y -- "$real")" | sha256sum | cut -c1-16)
   dir=$CACHE/$key
   mkdir -p -- "$dir" || return 1
   out=$dir/$2
@@ -416,7 +417,7 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     elif is_fragmented "$src"; then say "  [dry-run] 分段式 MP4（手表上无法快进），将无损重新封装后传输"
     else say "  [dry-run] 将原样传输"; fi
   elif [ "$do_tc" -eq 1 ]; then
-    work=$(cache_path "$src" "$name.mp4") || return 1
+    work=$(cache_path "$src" "$name.mp4" transcode) || return 1
     if [ -s "$work" ] && transcode_ok "$work"; then
       say "  使用已有转码副本: $work"
     else
@@ -432,7 +433,7 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     # 无损重新封装（不重新编码，画质与内容完全不变）为带索引的普通 MP4。
     say "  分段式 MP4，手表上无法快进：无损重新封装（不转码）"
     if [ "$DRY" -eq 0 ]; then
-      work=$(cache_path "$src" "$base") || return 1
+      work=$(cache_path "$src" "$base" remux) || return 1
       if [ -s "$work" ] && probe "$work" && ! is_fragmented "$work"; then
         say "  使用已有重新封装副本: $work"
       else

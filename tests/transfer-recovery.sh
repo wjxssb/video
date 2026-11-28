@@ -6,7 +6,12 @@
 #  4) cleanup deletes only directories whose .owner proves they are this run's; dry-run is read-only
 #  5-9) special file names, empty targets, --rename across gaps, backslashes
 set -uo pipefail
-T=${1:?local test dir}
+# Local files: a private temporary directory created here and removed at the end; no other local
+# file is ever written or deleted. The test video is generated in it.
+T=$(mktemp -d "${TMPDIR:-/tmp}/watch-transfer-test.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$T"' EXIT
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc=size=320x240:rate=30 -f lavfi -i sine=f=440 \
+  -t 4 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$T/plain test.mp4" || exit 1
 A=$HOME/.local/bin/adb
 S=${WATCH_SERIAL:-192.168.1.193:32769}
 # a fresh folder per run, so leftovers of an earlier run (files or media-index rows) cannot interfere
