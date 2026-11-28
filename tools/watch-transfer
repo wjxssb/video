@@ -18,6 +18,7 @@ fi
 TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_STAGE="" CUR_RESERVED="" reason=""
 RUNID=${RUNID_OVERRIDE:-"$(date +%s)-$$-$RANDOM$RANDOM"}  # 本次运行的唯一编号（RUNID_OVERRIDE 仅供测试）
 PLACEHOLDER="watch-transfer reservation $RUNID"
+STAGES_TRIED=()
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 
 say()  { printf '%s\n' "$*"; }
@@ -183,6 +184,17 @@ same_on_watch() { # 本地文件 手表文件：大小相同时再比 SHA-256（
   [ -n "$rsha" ] && [ "$rsha" = "$(sha256sum -- "$1" | cut -d' ' -f1)" ]
 }
 
+numbered_names() { # 名称主体 扩展名 → 打印手表目标目录里已存在的 "主体 (数字).扩展名"
+  adbw shell "cd $(rq "$DEST") && ls -1A" </dev/null 2>/dev/null | tr -d '\r' |
+    STEM=$1 EXT=$2 python3 -c '
+import os, re, sys
+pat = re.compile(re.escape(os.environ["STEM"]) + r" \((\d+)\)\." + re.escape(os.environ["EXT"]) + r"$")
+for line in sys.stdin:
+    name = line.rstrip("\n")
+    if pat.fullmatch(name):
+        print(name)'
+}
+
 transcode_ok() { # 转码副本有视频流且符合手表解码上限（会设置 reason）
   reason=""
   probe "$1" || return 1
@@ -207,9 +219,15 @@ on_int() {
   exit 130
 }
 
-# 只清理本次运行在手表上创建的东西：私有暂存目录，以及内容仍是本次占位标记的目标名。
+# 删除一个暂存目录，前提是它里面的 .owner 正好是本次运行的标记，也就是确实由本次运行创建：
+# mkdir 失败（目录原本就在）时不会写入 .owner，所以别人的目录永远不会被删除。
+remove_owned_stage() { # 远端目录
+  adbw shell "d=$(rq "$1"); if [ -f \"\$d/.owner\" ] && [ \"\$(cat \"\$d/.owner\")\" = $(rq "$PLACEHOLDER") ]; then rm -rf \"\$d\"; fi" </dev/null >/dev/null 2>&1
+}
+
+# 只清理本次运行在手表上创建的东西：本次的暂存目录，以及内容仍是本次占位标记的目标名。
 remote_cleanup() {
-  if [ -n "$CUR_STAGE" ]; then adbw shell "rm -rf $(rq "$CUR_STAGE")" </dev/null >/dev/null 2>&1; fi
+  if [ -n "$CUR_STAGE" ]; then remove_owned_stage "$CUR_STAGE"; fi
   if [ -n "$CUR_RESERVED" ]; then reclaim_placeholder "$CUR_RESERVED" >/dev/null; fi
   CUR_STAGE="" CUR_RESERVED=""
 }
@@ -226,21 +244,25 @@ name_taken() { # 远端路径 → 打印 yes / no
   remote_exists "$1"
 }
 
-# 结束时删除本次运行可能因回复丢失而遗留的暂存目录（目录名含本次运行编号）。
+# 结束时清理本次运行尝试创建过的暂存目录（包括回复在断线中丢失的那些）；
+# 只按记录下来的确切名字逐个处理，并且只删 .owner 证明属于本次运行的目录。
 cleanup_run_leftovers() {
   [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
-  adbw shell "rm -rf $(rq "$DEST")/.watch-transfer.$RUNID.*" </dev/null >/dev/null 2>&1
+  local d
+  for d in "${STAGES_TRIED[@]}"; do remove_owned_stage "$d"; done
+  STAGES_TRIED=()
 }
 
 push_verified() { # 本地源文件 远端最终路径：传到私有暂存目录，校验后再放到不会覆盖任何文件的目标名
   local src=$1 final=$2 stage tmp lsize lsha rsize rsha res n
   lsize=$(stat -c %s "$src") || return 1
   lsha=$(sha256sum "$src" | cut -d' ' -f1) || return 1
-  # 1) 私有暂存目录：mkdir 在名字已存在时失败（原子操作），所以这个目录只属于本次运行，
-  #    传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个同时运行的传输。
+  # 1) 私有暂存目录：mkdir 在名字已存在时失败（原子操作），只有创建成功才写入本次运行的
+  #    .owner 标记。传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个传输。
   for n in 1 2 3 4 5 6 7 8; do
     stage="${final%/*}/.watch-transfer.$RUNID.$RANDOM$RANDOM"
-    res=$(adbw shell "mkdir $(rq "$stage") 2>/dev/null && echo MADE || echo USED" </dev/null 2>/dev/null | tr -d '\r')
+    STAGES_TRIED+=("$stage")
+    res=$(adbw shell "if mkdir $(rq "$stage") 2>/dev/null; then printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$stage/.owner") && echo MADE; else echo USED; fi" </dev/null 2>/dev/null | tr -d '\r')
     [ "$res" = USED ] || break
   done
   if [ "$res" != MADE ]; then
@@ -276,13 +298,16 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   #    再把暂存文件改名替换的只是自己的占位；任何先存在的文件、别的程序或另一个传输
   #    建的同名文件都不会被替换。
   CUR_RESERVED=$final
-  res=$(adbw shell "if ( set -C; printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$final") ) 2>/dev/null; then echo RESERVED; else echo EXISTS; fi" </dev/null 2>/dev/null | tr -d '\r')
+  res=$(adbw shell "f=$(rq "$final"); if ( set -C; printf '%s\n' $(rq "$PLACEHOLDER") > \"\$f\" ) 2>/dev/null; then echo RESERVED; elif [ -e \"\$f\" ]; then echo EXISTS; else echo REFUSED; fi" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != RESERVED ]; then
     if [ -z "$res" ] && ! device_ready; then CUR_STAGE=""; CUR_RESERVED=""; warn "  手表连接中断，本文件未完成"; return 3; fi
-    [ "$res" = EXISTS ] && CUR_RESERVED="" # 名字属于别人：清理时绝不碰它
+    CUR_RESERVED="" # 名字属于别人或根本没建成：清理时绝不碰它
+    if [ "$res" = REFUSED ]; then
+      remote_cleanup; warn "  手表存储拒绝创建这个文件名，未放入（手表上已有的文件未改动）"; return 1
+    fi
     remote_cleanup; warn "  目标名已被占用，未放入（手表上已有的文件未改动）"; return 1
   fi
-  res=$(adbw shell "mv -f $(rq "$tmp") $(rq "$final") && rmdir $(rq "$stage") && echo OK" </dev/null 2>/dev/null | tr -d '\r')
+  res=$(adbw shell "mv -f $(rq "$tmp") $(rq "$final") && rm -f $(rq "$stage/.owner") && rmdir $(rq "$stage") && echo OK" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != OK ]; then
     if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
     remote_cleanup; warn "  无法放入最终位置，已清理本次的暂存文件和占位"; return 1
@@ -294,16 +319,18 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
 # 让媒体库收录文件。经隐藏的 .part 临时名再改名的文件不会被自动扫描，
 # 条目停在 is_pending=1，只有 adb shell 自己可见，播放器查不到；这里显式扫描并等待收录完成。
 media_index() { # 远端文件路径
-  local real where state i
-  real=$(adbw shell "readlink -f $(rq "$1")" 2>/dev/null | tr -d '\r')
+  local real where state i uri
+  real=$(adbw shell "readlink -f $(rq "$1")" </dev/null 2>/dev/null | tr -d '\r')
   if [ -z "$real" ]; then
     if ! device_ready; then warn "  手表连接中断，媒体库未收录"; return 3; fi
     warn "  无法解析手表端路径，媒体库未收录"; return 1
   fi
   where="_data='${real//\'/\'\'}'"
-  adbw shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d $(rq "file://$real")" >/dev/null 2>&1
+  # 路径按 URI 规则百分号编码：文件名里的 # ? % 空格等不会被当成 URI 的片段或参数
+  uri=$(python3 -c 'import sys, urllib.parse; print("file://" + urllib.parse.quote(sys.argv[1], safe="/"))' "$real")
+  adbw shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d $(rq "$uri")" </dev/null >/dev/null 2>&1
   for i in $(seq 1 20); do
-    state=$(adbw shell "content query --uri content://media/external/video/media --projection is_pending --where $(rq "$where")" 2>/dev/null | tr -d '\r')
+    state=$(adbw shell "content query --uri content://media/external/video/media --projection is_pending --where $(rq "$where")" </dev/null 2>/dev/null | tr -d '\r')
     case $state in *is_pending=0*) say "  媒体库已收录"; return 0 ;; esac
     sleep 1
   done
@@ -351,6 +378,14 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
   fi
   work=$src; final=$base
   if [ "$do_tc" -eq 1 ]; then final=$name.mp4; fi
+  # 手表共享存储（MediaProvider FUSE）按 FAT 规则拒绝控制字符和 " * / : < > ? \ |，
+  # 这样的名字在手表上建不出来，换成 _ 并告知
+  local safe
+  safe=$(printf '%s' "$final" | LC_ALL=C sed 's/[[:cntrl:]"*:<>?\\|]/_/g')
+  if [ "$safe" != "$final" ]; then
+    say "  文件名含手表不允许的字符，在手表上保存为: $safe"
+    final=$safe
+  fi
   if [ "$DRY" -eq 1 ]; then
     if [ "$do_tc" -eq 1 ]; then say "  [dry-run] 将转码为兼容版本后传输"
     elif is_fragmented "$src"; then say "  [dry-run] 分段式 MP4（手表上无法快进），将无损重新封装后传输"
@@ -397,19 +432,31 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     if [ "$exists" = yes ]; then
       if [ "$RENAME" -eq 1 ]; then
         stem=${final%.*}; ext=${final##*.}
+        # 先查看所有已存在的 "名称 (数字).扩展名"：上次已另存过一份内容相同的（重试时），
+        # 不论编号是几、中间是否有空号，都只补做收录，不再另存
+        if [ "$DRY" -eq 0 ]; then
+          while IFS= read -r cand; do
+            [ -n "$cand" ] || continue
+            if same_on_watch "$work" "$DEST/$cand"; then
+              say "  手表上已有内容相同的 $cand，确认媒体库收录"
+              media_index "$DEST/$cand" || return $?
+              return 0
+            fi
+          done < <(numbered_names "$stem" "$ext")
+        fi
         while :; do
           cand="$stem ($i).$ext"
           [ "$(name_taken "$DEST/$cand")" = yes ] || break
-          if [ "$DRY" -eq 0 ] && same_on_watch "$work" "$DEST/$cand"; then
-            # 上次已另存为这个名字（重试时），只补做收录，不再另存一份
-            say "  手表上已有内容相同的 $cand，确认媒体库收录"
-            media_index "$DEST/$cand" || return $?
-            return 0
-          fi
           i=$((i+1))
         done
         final=$cand; say "  手表已有同名文件，另存为: $final"
       else
+        if [ "$(adbw shell "stat -c %s $(rq "$DEST/$final")" </dev/null 2>/dev/null | tr -d '\r')" = 0 ]; then
+          # 0 字节文件可能是某次传输在占位那一瞬间被中断留下的，但无法证明是本工具建的，
+          # 所以绝不自动删除，只提示用户确认
+          warn "  手表上 $DEST/$final 是 0 字节的空文件，可能是之前中断的传输留下的占位。确认无用后可在手表上删除它再重新运行；本工具不会自动删除或覆盖它。"
+          return 2
+        fi
         warn "  手表已存在 $DEST/$final，跳过（不覆盖；加 --rename 可另存）"; return 2
       fi
     fi

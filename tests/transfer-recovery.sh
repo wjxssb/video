@@ -44,6 +44,32 @@ check "(2) indexed again" 'on "content query --uri content://media/external/vide
 check "original different file untouched" '[ "$(on "cat \"$D/plain test.mp4\"")" = different ]'
 check "no staging dirs left" '[ "$(on "ls -a $D | grep -c watch-transfer")" = 0 ]'
 
+# 4) a directory that only matches this run's name pattern but was not created by it survives
+rid="test-run-4"
+on "mkdir -p '$D/.watch-transfer.$rid.backup' && echo keep > '$D/.watch-transfer.$rid.backup/video.mp4'"
+cp "$f" "$T/r4.mp4"; out=$(RUNID_OVERRIDE=$rid WATCH_DEST=$D "$W" "$T/r4.mp4" 2>&1); rm -f "$T/r4.mp4"
+check "foreign same-pattern directory survives" '[ "$(on "cat \"$D/.watch-transfer.$rid.backup/video.mp4\"")" = keep ]'
+check "own staging dir removed" '[ "$(on "ls -a $D | grep -c \"watch-transfer.$rid\"")" = 1 ]'
+
+# 5) file names with URI-special characters (# % space) are indexed
+cp "$f" "$T/a#b %d.mp4"; out=$(WATCH_DEST=$D "$W" "$T/a#b %d.mp4" 2>&1); rm -f "$T/a#b %d.mp4"
+check "name with # % space indexed" 'echo "$out" | grep -q "媒体库已收录"'
+
+# 5b) characters the watch storage refuses (FAT rules) are replaced, and the file arrives
+cp "$f" "$T/q?s*t.mp4"; out=$(WATCH_DEST=$D "$W" "$T/q?s*t.mp4" 2>&1); rm -f "$T/q?s*t.mp4"
+check "name with ? * saved as q_s_t.mp4" 'echo "$out" | grep -q "保存为: q_s_t.mp4" && [ "$(on "stat -c %s \"$D/q_s_t.mp4\"")" = "$(stat -c %s "$f")" ]'
+
+# 6) an empty file at the target name is reported, never removed
+on "printf '' > '$D/hollow.mp4'"; cp "$f" "$T/hollow.mp4"
+out=$(WATCH_DEST=$D "$W" "$T/hollow.mp4" 2>&1); rm -f "$T/hollow.mp4"
+check "empty target reported and kept" 'echo "$out" | grep -q "0 字节的空文件" && [ "$(on "stat -c %s \"$D/hollow.mp4\"")" = 0 ]'
+
+# 7) --rename finds an identical copy at a higher number across a gap
+on "rm -f '$D/plain test (2).mp4'"
+"$A" -s "$S" push "$f" "$D/.seed.part" </dev/null >/dev/null; on "mv '$D/.seed.part' '$D/plain test (3).mp4'"
+out=$(WATCH_DEST=$D "$W" --rename "$f" 2>&1)
+check "rename finds (3) across a gap" 'echo "$out" | grep -q "plain test (3).mp4，确认媒体库收录" && [ "$(on "ls \"$D\" | grep -c \"plain test (2)\"")" = 0 ]'
+
 on "rm -rf $D; content delete --uri content://media/external/file --where \"_data LIKE '%/Download/wt-recovery%'\"" >/dev/null
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]
