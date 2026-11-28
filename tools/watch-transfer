@@ -360,13 +360,17 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   #    建的同名文件都不会被替换。
   CUR_RESERVED=$final
   RESERVED_TRIED+=("$final") # 回复可能丢失：退出时再确认一次这个名字上有没有留下本次的占位
-  res=$(adbw shell "f=$(rq "$final"); if ( set -C; printf '%s\n' $(rq "$PLACEHOLDER") > \"\$f\" ) 2>/dev/null; then echo RESERVED; elif [ -e \"\$f\" ]; then echo EXISTS; else echo REFUSED; fi" </dev/null 2>/dev/null | tr -d '\r')
+  # 先独占创建空文件（这一步决定名字归谁），再写标记。写标记失败时，这个文件是本条命令
+  # 刚独占建成的，同一条命令里立即删掉；删不掉才报告确切路径。
+  res=$(adbw shell "f=$(rq "$final"); if ( set -C; : > \"\$f\" ) 2>/dev/null; then if printf '%s\n' $(rq "$PLACEHOLDER") > \"\$f\"; then echo RESERVED; else rm -f \"\$f\" && echo NOMARK_REMOVED || echo NOMARK; fi; elif [ -e \"\$f\" ]; then echo EXISTS; else echo REFUSED; fi" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != RESERVED ]; then
     if [ -z "$res" ] && ! device_ready; then CUR_STAGE=""; CUR_RESERVED=""; warn "  手表连接中断，本文件未完成"; return 3; fi
-    CUR_RESERVED="" # 名字属于别人或根本没建成：清理时绝不碰它
-    if [ "$res" = REFUSED ]; then
-      remote_cleanup; warn "  手表存储拒绝创建这个文件名，未放入（手表上已有的文件未改动）"; return 1
-    fi
+    CUR_RESERVED="" # 名字属于别人、根本没建成或已在命令里删掉：清理时绝不碰它
+    case $res in
+      REFUSED) remote_cleanup; warn "  手表存储拒绝创建这个文件名，未放入（手表上已有的文件未改动）"; return 1 ;;
+      NOMARK_REMOVED) remote_cleanup; warn "  手表上无法写入占位标记（存储已满？），本文件未传输；刚建的占位已删除"; return 1 ;;
+      NOMARK) remote_cleanup; warn "  手表上 $final 是本次刚建、写不进标记也没能删除的占位文件，可在手表上删除"; return 1 ;;
+    esac
     remote_cleanup; warn "  目标名已被占用，未放入（手表上已有的文件未改动）"; return 1
   fi
   res=$(adbw shell "mv -f $(rq "$tmp") $(rq "$final") && rm -f $(rq "$stage/.owner") && rmdir $(rq "$stage") && echo OK" </dev/null 2>/dev/null | tr -d '\r')
