@@ -22,6 +22,7 @@ RUNID="$(date +%s)-$$-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 PLACEHOLDER="watch-transfer reservation $RUNID"
 STAGES_TRIED=()
 RESERVED_TRIED=()
+RESERVED_UNCERTAIN=()
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 
 say()  { printf '%s\n' "$*"; }
@@ -271,7 +272,7 @@ name_taken() { # 远端路径 → 打印 yes / no
 # （例如手表已断开）逐个列出确切路径，方便之后手动删除。
 cleanup_run_leftovers() {
   [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
-  [ ${#STAGES_TRIED[@]} -gt 0 ] || [ ${#RESERVED_TRIED[@]} -gt 0 ] || return 0
+  [ ${#STAGES_TRIED[@]} -gt 0 ] || [ ${#RESERVED_TRIED[@]} -gt 0 ] || [ ${#RESERVED_UNCERTAIN[@]} -gt 0 ] || return 0
   local d state
   local -a unsure=()
   for d in "${STAGES_TRIED[@]}"; do
@@ -288,6 +289,13 @@ cleanup_run_leftovers() {
     [ "$state" = CLEAR ] || unsure+=("$d（目标名上可能留有本次的占位文件，内容为一行 watch-transfer reservation …）")
   done
   RESERVED_TRIED=()
+  # 占位命令的回复丢失过的名字：若那里是一个小文件，内容是本次标记的开头部分（包括空文件），
+  # 就可能是写了一半的本次占位。无法证明归属，所以只列出、绝不删除。
+  for d in "${RESERVED_UNCERTAIN[@]}"; do
+    state=$(adbw shell "f=$(rq "$d"); m=$(rq "$PLACEHOLDER"); if [ -f \"\$f\" ] && [ \$(stat -c %s \"\$f\") -lt 200 ]; then c=\$(cat \"\$f\"); case \"\$m\" in \"\$c\"*) echo PARTIAL ;; *) echo CLEAR ;; esac; else echo CLEAR; fi" 2>/dev/null | tr -d '\r')
+    [ "$state" = CLEAR ] || unsure+=("$d（可能是写了一半的本次占位文件：空文件或只含 watch-transfer reservation 的一部分）")
+  done
+  RESERVED_UNCERTAIN=()
   if [ ${#unsure[@]} -gt 0 ]; then
     warn "以下是本次运行使用过的暂存目录或占位名，但未能确认已清理（手表可能已断开，或无法证明归属）。请在手表上查看，确认只是传输临时数据后再删除："
     for d in "${unsure[@]}"; do printf '  %s\n' "$d" >&2; done
@@ -364,6 +372,7 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   # 刚独占建成的，同一条命令里立即删掉；删不掉才报告确切路径。
   res=$(adbw shell "f=$(rq "$final"); if ( set -C; : > \"\$f\" ) 2>/dev/null; then if printf '%s\n' $(rq "$PLACEHOLDER") > \"\$f\"; then echo RESERVED; else rm -f \"\$f\" && echo NOMARK_REMOVED || echo NOMARK; fi; elif [ -e \"\$f\" ]; then echo EXISTS; else echo REFUSED; fi" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != RESERVED ]; then
+    if [ -z "$res" ]; then RESERVED_UNCERTAIN+=("$final"); fi # 回复丢失：可能留下不完整的占位
     if [ -z "$res" ] && ! device_ready; then CUR_STAGE=""; CUR_RESERVED=""; warn "  手表连接中断，本文件未完成"; return 3; fi
     CUR_RESERVED="" # 名字属于别人、根本没建成或已在命令里删掉：清理时绝不碰它
     case $res in

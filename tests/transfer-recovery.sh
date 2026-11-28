@@ -104,6 +104,14 @@ check "exit cleanup reclaims own placeholder" '[ "$(on "ls \"$D\" | grep -c \"^l
 check "exit cleanup leaves foreign file" '[ "$(on "cat \"$D/foreign.mp4\"")" = foreign ] && [ -z "$out" ]'
 on "rm -f '$D/foreign.mp4'"
 
+# 4f) a reservation whose reply was lost: an empty or partial marker file there is listed, never
+#     deleted; an unrelated file there is neither listed nor touched
+on "printf '' > '$D/half.mp4'; printf 'watch-transfer res' > '$D/half2.mp4'; echo other > '$D/other.mp4'"
+out=$(fn run-4f 'RESERVED_UNCERTAIN=("$DEST/half.mp4" "$DEST/half2.mp4" "$DEST/other.mp4"); cleanup_run_leftovers' 2>&1)
+check "uncertain partial placeholders listed" 'echo "$out" | grep -q "half.mp4" && echo "$out" | grep -q "half2.mp4" && ! echo "$out" | grep -q "other.mp4"'
+check "uncertain placeholders never deleted" '[ "$(on "ls \"$D\" | grep -c -E \"^(half|half2|other)\\.mp4$\"")" = 3 ]'
+on "rm -f '$D/half.mp4' '$D/half2.mp4' '$D/other.mp4'"
+
 # 4c) --dry-run is read-only: even this run's own placeholder marker is left in place
 on "printf '%s\n' 'watch-transfer reservation run-4c' > '$D/dry.mp4'"
 fn run-4c 'DRY=1; name_taken "$DEST/dry.mp4"' >/dev/null
