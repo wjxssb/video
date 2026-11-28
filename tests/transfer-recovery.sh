@@ -14,14 +14,20 @@ ffmpeg -nostdin -loglevel error -f lavfi -i testsrc=size=320x240:rate=30 -f lavf
   -t 4 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$T/plain test.mp4" || exit 1
 A=$HOME/.local/bin/adb
 S=${WATCH_SERIAL:-192.168.1.193:32769}
-# a fresh folder per run, so leftovers of an earlier run (files or media-index rows) cannot interfere
-D=/sdcard/Download/wt-recovery-$$-$RANDOM
 W=$(cd "$(dirname "$0")/.." && pwd)/tools/watch-transfer
 on() { "$A" -s "$S" shell "$1" </dev/null | tr -d '\r'; }
 pass=0 fail=0
 check() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
 
-on "rm -rf $D; mkdir -p $D"
+# A fresh test folder on the watch, created exclusively: mkdir fails if the name exists, so an
+# existing folder is never used, emptied or removed. 128 random bits make a collision unrealistic;
+# on one, another name is tried. Only a folder this run created is ever deleted.
+D=""
+for i in 1 2 3 4 5; do
+  cand=/sdcard/Download/wt-recovery-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  [ "$(on "mkdir '$cand' 2>/dev/null && echo MADE")" = MADE ] && { D=$cand; break; }
+done
+[ -n "$D" ] || { echo "cannot create a fresh test folder on the watch"; exit 1; }
 f="$T/plain test.mp4"
 
 # Function-level helper: load watch-transfer without running main, as one run with a known marker
