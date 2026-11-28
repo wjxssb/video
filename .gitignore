@@ -1,0 +1,11 @@
+/build/
+*.apk
+*.idsig
+*.keystore
+*.jks
+storepass
+*.mp4
+*.m4v
+*.mov
+*.png
+!app/res/**/*.png

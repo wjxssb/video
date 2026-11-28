@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# watch-transfer: 通过 ADB 无线调试，把本地视频传到 Galaxy Watch（Wear OS）的 /sdcard/Movies。
+# 原始文件只读：不修改、不删除。手表上已有的同名文件不覆盖（默认跳过；--rename 另存为新名字）。
+# 兼容性上限取自手表 /vendor/etc/media_codecs_c2.xml（c2.exynos.h264.decoder：尺寸 1920x1088，性能点 1920x1080@60）。
+set -uo pipefail
+
+SERIAL=${WATCH_SERIAL:-192.168.1.193:32769}   # 连接端口（端口变了会按 IP 自动查找）；配对端口只用于 adb pair
+DEST=${WATCH_DEST:-/sdcard/Movies}
+CACHE=${WATCH_CACHE:-$HOME/.cache/watch-transfer}
+MAX_MB=${WATCH_MAX_MB:-1024}                  # 超过此体积视为"过大"，提示转码
+MAX_LONG=1920 MAX_SHORT=1088 MAX_FPS=60
+
+ADB=${ADB:-}
+if [ -z "$ADB" ]; then
+  if [ -x "$HOME/.local/bin/adb" ]; then ADB=$HOME/.local/bin/adb; else ADB=adb; fi
+fi
+
+TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_TMP=""
+V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf '警告: %s\n' "$*" >&2; }
+die()  { printf '错误: %s\n' "$1" >&2; exit "${2:-1}"; }
+adbw() { "$ADB" -s "$SERIAL" "$@"; }
+rq()   { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # 远端 shell 的单引号转义
+
+usage() {
+  cat <<EOF
+用法: watch-transfer [选项] 视频文件或目录 [更多文件或目录 ...]
+
+  --transcode   兼容性不符或体积过大的视频先转码为 H.264/AAC MP4（原文件不动，副本放在 $CACHE）
+  --rename      手表上已有同名文件时另存为 "名称 (2).mp4"（默认跳过，绝不覆盖）
+  --dry-run     只检查兼容性、体积和手表空间，不传输
+  --reindex     让手表媒体库重新收录 $DEST 中已有的视频（播放器看不到文件时使用）
+  -h, --help    显示本帮助
+
+环境变量: WATCH_SERIAL=$SERIAL  WATCH_DEST=$DEST  WATCH_MAX_MB=$MAX_MB
+EOF
+}
+
+device_ready() {
+  "$ADB" devices 2>/dev/null | awk -v s="$SERIAL" 'NR>1 && $1==s && $2=="device" {ok=1} END {exit !ok}'
+}
+
+# 无线调试每次重新开启都会换连接端口：已配对的手表会通过 mDNS 公布当前端口，按 IP 找到它。
+discover_serial() {
+  local ip=${SERIAL%:*} found
+  found=$(timeout 10 "$ADB" mdns services 2>/dev/null | awk -v ip="$ip" '$2 ~ /_adb-tls-connect/ && index($3, ip ":") == 1 {print $3; exit}')
+  if [ -z "$found" ]; then
+    found=$("$ADB" devices 2>/dev/null | awk -v ip="$ip" 'NR>1 && $2=="device" && index($1, ip ":") == 1 {print $1; exit}')
+  fi
+  [ -n "$found" ] && [ "$found" != "$SERIAL" ] || return 1
+  timeout 20 "$ADB" connect "$found" >/dev/null 2>&1
+  SERIAL=$found
+  device_ready
+}
+
+ensure_connected() {
+  device_ready && return 0
+  timeout 20 "$ADB" disconnect "$SERIAL" >/dev/null 2>&1
+  timeout 20 "$ADB" connect "$SERIAL" >/dev/null 2>&1
+  sleep 2
+  device_ready && return 0
+  if discover_serial; then
+    say "手表连接端口已变更，自动改用 $SERIAL"
+    return 0
+  fi
+  cat >&2 <<EOF
+错误: 无法连接手表 $SERIAL。请检查:
+  1) 电脑与手表连接的是同一个 Wi-Fi；
+  2) 手表「设置 > 连接 > 无线调试」已开启；
+  3) 连接端口与配对端口不同。端口在无线调试关闭/重开或手表重启后会变，
+     过期时请在手表上重新查看端口，并用 WATCH_SERIAL=IP:连接端口 指定；
+  4) 从未配对过的话，先执行: $ADB pair IP:配对端口 配对码
+EOF
+  return 2
+}
+
+remote_exists() { adbw shell "if [ -e $(rq "$1") ]; then echo yes; else echo no; fi" 2>/dev/null | tr -d '\r'; }
+
+free_mb() {
+  adbw shell "df -k $(rq "$DEST")" 2>/dev/null | tr -d '\r' | tail -1 | awk '{printf "%d", $4/1024}'
+}
+
+probe() { # 读取第一条视频流与第一条音频流的参数；返回 0 表示找到视频流
+  V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
+  local k v
+  while IFS='=' read -r k v; do
+    case $k in
+      codec_name) V_CODEC=$v ;;
+      profile) V_PROFILE=$v ;;
+      width) V_W=$v ;;
+      height) V_H=$v ;;
+      avg_frame_rate) V_FPS=$v ;;
+      pix_fmt) V_PIX=$v ;;
+    esac
+  done < <(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,profile,width,height,avg_frame_rate,pix_fmt -of default=nw=1 "$1" 2>/dev/null)
+  A_CODEC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$1" 2>/dev/null | head -1)
+  FMT=$(ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 "$1" 2>/dev/null | head -1)
+  [ -n "$V_CODEC" ]
+}
+
+fps_of() { awk -v f="$1" 'BEGIN{n=split(f,a,"/"); r=(n==2 && a[2]+0>0) ? a[1]/a[2] : a[1]+0; printf "%.2f", r}'; }
+
+problems() { # 输出不兼容原因，空字符串表示兼容
+  local -a why=()
+  case $FMT in *mp4*|*mov*) ;; *) why+=("容器 ${FMT:-未知}") ;; esac
+  [ "$V_CODEC" = h264 ] || why+=("视频编码 ${V_CODEC:-未知}，需要 H.264")
+  case $V_PROFILE in High|Main|Baseline|"Constrained Baseline") ;; *) why+=("H.264 规格 ${V_PROFILE:-未知}") ;; esac
+  [ "$V_PIX" = yuv420p ] || why+=("像素格式 ${V_PIX:-未知}，需要 yuv420p")
+  local long=$V_W short=$V_H
+  if [ "$V_W" -lt "$V_H" ]; then long=$V_H; short=$V_W; fi
+  if [ "$long" -gt "$MAX_LONG" ] || [ "$short" -gt "$MAX_SHORT" ]; then
+    why+=("分辨率 ${V_W}x${V_H} 超过手表解码上限 ${MAX_LONG}x${MAX_SHORT}")
+  fi
+  if awk -v f="$V_FPS" -v m="$MAX_FPS" 'BEGIN{n=split(f,a,"/"); r=(n==2 && a[2]+0>0) ? a[1]/a[2] : a[1]+0; exit !(r > m + 0.5)}'; then
+    why+=("帧率 $(fps_of "$V_FPS") 超过 $MAX_FPS")
+  fi
+  case $A_CODEC in ""|aac|mp3) ;; *) why+=("音频 $A_CODEC，需要 AAC/MP3") ;; esac
+  local out="" r
+  for r in "${why[@]}"; do out+="${out:+；}$r"; done
+  printf '%s' "$out"
+}
+
+transcode() { # 源文件 输出文件：缩放到不超过 1920 宽、1080 高（不放大），H.264 High + AAC；原文件不动
+  [ "$1" != "$2" ] || { warn "转码输出不能覆盖源文件"; return 1; }
+  local vf="scale='min($MAX_LONG,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+  if awk -v f="$V_FPS" -v m="$MAX_FPS" 'BEGIN{n=split(f,a,"/"); r=(n==2 && a[2]+0>0) ? a[1]/a[2] : a[1]+0; exit !(r > m + 0.5)}'; then
+    vf+=",fps=$MAX_FPS"
+  fi
+  ffmpeg -nostdin -hide_banner -loglevel error -y -i "$1" \
+    -map 0:v:0 -map '0:a:0?' -vf "$vf" \
+    -c:v libx264 -preset medium -crf 23 -profile:v high -level:v 4.2 -pix_fmt yuv420p \
+    -c:a aac -b:a 128k -ac 2 -movflags +faststart -f mp4 "$2"
+}
+
+is_fragmented() { # 顶层出现 moof 盒子即为分段式 MP4
+  python3 - "$1" <<'PY'
+import os, struct, sys
+path = sys.argv[1]; size = os.path.getsize(path); pos = 0
+with open(path, 'rb') as f:
+    while pos + 8 <= size:
+        f.seek(pos); h = f.read(16)
+        box, kind = struct.unpack('>I4s', h[:8])
+        if box == 1: box = struct.unpack('>Q', h[8:16])[0]
+        elif box == 0: box = size - pos
+        if kind == b'moof': sys.exit(0)
+        if box < 8: break
+        pos += box
+sys.exit(1)
+PY
+}
+
+remux() { # 源文件 输出：只换封装，音视频数据逐包复制；核对包数一致
+  ffmpeg -nostdin -hide_banner -loglevel error -y -i "$1" -map 0 -c copy -movflags +faststart -f mp4 "$2" || return 1
+  local a b
+  a=$(ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$1" | tr '\n' ' ')
+  b=$(ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$2" | tr '\n' ' ')
+  [ -n "$a" ] && [ "$a" = "$b" ] || { warn "  重新封装后数据包数量不一致（$a / $b）"; return 1; }
+}
+
+on_int() {
+  if [ -n "$CUR_TMP" ]; then adbw shell "rm -f $(rq "$CUR_TMP")" >/dev/null 2>&1; fi
+  printf '\n已中断。未完成的临时文件已清理，已完成的文件保持不变。\n' >&2
+  exit 130
+}
+
+push_verified() { # 本地源文件 远端最终路径：先传临时文件，校验大小与 SHA-256 后才改名
+  local src=$1 final=$2 tmp lsize lsha rsize rsha res
+  tmp=${final%/*}/.${final##*/}.part
+  lsize=$(stat -c %s "$src") || return 1
+  lsha=$(sha256sum "$src" | cut -d' ' -f1) || return 1
+  CUR_TMP=$tmp
+  adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
+  if ! adbw push "$src" "$tmp"; then
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
+    warn "  传输失败"; return 1
+  fi
+  rsize=$(adbw shell "stat -c %s $(rq "$tmp")" 2>/dev/null | tr -d '\r')
+  if [ -z "$rsize" ]; then
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
+    warn "  无法读取手表端文件大小，已丢弃临时文件"; return 1
+  fi
+  if [ "$rsize" != "$lsize" ]; then
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+    warn "  大小不一致：本地 $lsize 字节，手表 ${rsize:-未知} 字节"; return 1
+  fi
+  say "  校验 SHA-256（手表端计算）..."
+  rsha=$(adbw shell "sha256sum $(rq "$tmp")" 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
+  if [ -z "$rsha" ]; then
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
+    warn "  无法获取手表端 SHA-256，已丢弃临时文件"; return 1
+  fi
+  if [ "$rsha" != "$lsha" ]; then
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+    warn "  SHA-256 不一致，已丢弃临时文件"; return 1
+  fi
+  res=$(adbw shell "if [ -e $(rq "$final") ]; then echo EXISTS; else mv $(rq "$tmp") $(rq "$final") && echo OK; fi" 2>/dev/null | tr -d '\r')
+  CUR_TMP=""
+  if [ "$res" != OK ]; then
+    if [ -z "$res" ] && ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
+    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
+    warn "  无法放入最终位置（$res），已丢弃临时文件"; return 1
+  fi
+  media_index "$final" || return $?
+}
+
+# 让媒体库收录文件。经隐藏的 .part 临时名再改名的文件不会被自动扫描，
+# 条目停在 is_pending=1，只有 adb shell 自己可见，播放器查不到；这里显式扫描并等待收录完成。
+media_index() { # 远端文件路径
+  local real where state i
+  real=$(adbw shell "readlink -f $(rq "$1")" 2>/dev/null | tr -d '\r')
+  if [ -z "$real" ]; then
+    if ! device_ready; then warn "  手表连接中断，媒体库未收录"; return 3; fi
+    warn "  无法解析手表端路径，媒体库未收录"; return 1
+  fi
+  where="_data='${real//\'/\'\'}'"
+  adbw shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d $(rq "file://$real")" >/dev/null 2>&1
+  for i in $(seq 1 20); do
+    state=$(adbw shell "content query --uri content://media/external/video/media --projection is_pending --where $(rq "$where")" 2>/dev/null | tr -d '\r')
+    case $state in *is_pending=0*) say "  媒体库已收录"; return 0 ;; esac
+    sleep 1
+  done
+  if ! device_ready; then warn "  手表连接中断，媒体库未收录"; return 3; fi
+  warn "  媒体库在 20 秒内未收录（${state:-无记录}），播放器可能看不到此文件；可运行 watch-transfer --reindex 重试"
+  return 1
+}
+
+reindex() { # 对手表目标目录中已有的视频重新扫描入库
+  local f n=0 bad=0 rc
+  local -a names=()
+  # 先读完整个列表：adb shell 会读取标准输入，不能在 while-read 循环里调用
+  mapfile -t names < <(adbw shell "cd $(rq "$DEST") && ls -1" </dev/null 2>/dev/null | tr -d '\r' | grep -i -E '\.(mp4|m4v|mov)$')
+  for f in "${names[@]}"; do
+    [ -n "$f" ] || continue
+    n=$((n+1))
+    say "[$n/${#names[@]}] $f"
+    media_index "$DEST/$f" </dev/null; rc=$?
+    [ "$rc" -eq 3 ] && { warn "手表连接中断，已停止"; exit 2; }
+    [ "$rc" -eq 0 ] || bad=$((bad+1))
+  done
+  say ""
+  say "重新入库完成：共 $n 个，失败 $bad 个。"
+  [ "$bad" -eq 0 ]
+}
+
+process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3 连接中断
+  local src=$1 tag=$2 base name work final size_mb reason ans do_tc=0 exists stem ext cand i=2
+  base=${src##*/}; name=${base%.*}
+  size_mb=$(( $(stat -c %s "$src") / 1048576 ))
+  say ""
+  say "[$tag] $base（${size_mb} MB）"
+  if ! probe "$src"; then warn "  无法读取视频流，跳过"; return 2; fi
+  reason=$(problems)
+  if [ -n "$reason" ] || [ "$size_mb" -gt "$MAX_MB" ]; then
+    if [ -n "$reason" ]; then say "  不兼容: $reason"; else say "  体积较大（超过 ${MAX_MB} MB）"; fi
+    do_tc=$TRANSCODE
+    if [ "$do_tc" -eq 0 ] && [ "$DRY" -eq 0 ] && [ -t 0 ]; then
+      read -r -p "  是否转码为兼容版本后再传（原文件不动）？[y/N] " ans
+      case $ans in y|Y|yes|YES) do_tc=1 ;; esac
+    fi
+    if [ "$do_tc" -eq 0 ] && [ -n "$reason" ]; then
+      say "  → 跳过（加 --transcode 可自动转码）"; return 2
+    fi
+  fi
+  work=$src; final=$base
+  if [ "$do_tc" -eq 1 ]; then final=$name.mp4; fi
+  if [ "$DRY" -eq 1 ]; then
+    if [ "$do_tc" -eq 1 ]; then say "  [dry-run] 将转码为兼容版本后传输"
+    elif is_fragmented "$src"; then say "  [dry-run] 分段式 MP4（手表上无法快进），将无损重新封装后传输"
+    else say "  [dry-run] 将原样传输"; fi
+  elif [ "$do_tc" -eq 1 ]; then
+    mkdir -p "$CACHE"; work=$CACHE/$name.mp4
+    if [ -s "$work" ] && [ "$work" -nt "$src" ]; then
+      say "  使用已有转码副本: $work"
+    else
+      say "  转码中 → $work"
+      if ! transcode "$src" "$work.part"; then warn "  转码失败"; rm -f "$work.part"; return 1; fi
+      mv -f "$work.part" "$work"
+    fi
+    probe "$work" || { warn "  转码结果没有视频流"; return 1; }
+    reason=$(problems)
+    [ -z "$reason" ] || { warn "  转码后仍不兼容: $reason"; return 1; }
+    size_mb=$(( $(stat -c %s "$work") / 1048576 ))
+    say "  转码完成（${size_mb} MB），原文件未改动"
+  elif is_fragmented "$src"; then
+    # 分段式 MP4（moof 片段、没有整体索引）：手表播放器无法在其中跳转，快进会回到开头。
+    # 无损重新封装（不重新编码，画质与内容完全不变）为带索引的普通 MP4。
+    say "  分段式 MP4，手表上无法快进：无损重新封装（不转码）"
+    if [ "$DRY" -eq 0 ]; then
+      mkdir -p "$CACHE"; work=$CACHE/$base
+      if [ -s "$work" ] && [ "$work" -nt "$src" ] && ! is_fragmented "$work"; then
+        say "  使用已有重新封装副本: $work"
+      else
+        if ! remux "$src" "$work.part"; then warn "  重新封装失败"; rm -f "$work.part"; return 1; fi
+        mv -f "$work.part" "$work"
+      fi
+      size_mb=$(( $(stat -c %s "$work") / 1048576 ))
+    fi
+  fi
+  if [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ]; then
+    ensure_connected || return 3
+  fi
+  if [ "$ONLINE" -eq 1 ]; then
+    exists=$(remote_exists "$DEST/$final")
+    if [ "$exists" = yes ]; then
+      if [ "$RENAME" -eq 1 ]; then
+        stem=${final%.*}; ext=${final##*.}
+        while :; do cand="$stem ($i).$ext"; [ "$(remote_exists "$DEST/$cand")" = yes ] || break; i=$((i+1)); done
+        final=$cand; say "  手表已有同名文件，另存为: $final"
+      else
+        warn "  手表已存在 $DEST/$final，跳过（不覆盖；加 --rename 可另存）"; return 2
+      fi
+    fi
+  fi
+  if [ "$DRY" -eq 1 ]; then
+    [ "$ONLINE" -eq 1 ] && say "  [dry-run] 目标: $DEST/$final（未传输）"
+    return 0
+  fi
+  if [ "$size_mb" -gt "$FREE_MB" ]; then
+    warn "  手表空间不足：需要 ${size_mb} MB，可用 ${FREE_MB} MB"; return 1
+  fi
+  say "  传输到 $DEST/$final"
+  push_verified "$work" "$DEST/$final" || return $?
+  FREE_MB=$((FREE_MB - size_mb))
+  say "  完成：大小与 SHA-256 一致"
+  return 0
+}
+
+main() {
+  local -a FILES=() list=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --transcode) TRANSCODE=1 ;;
+      --rename) RENAME=1 ;;
+      --dry-run|-n) DRY=1 ;;
+      --reindex) REINDEX=1 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) usage >&2; die "未知选项: $1" 3 ;;
+      *) FILES+=("$1") ;;
+    esac
+    shift
+  done
+  if [ "$REINDEX" -eq 1 ]; then
+    command -v "$ADB" >/dev/null 2>&1 || die "找不到 adb（可设置 ADB 环境变量）" 3
+    ensure_connected || exit 2
+    reindex
+    exit $?
+  fi
+  [ ${#FILES[@]} -gt 0 ] || { usage >&2; exit 3; }
+  local c
+  for c in ffmpeg ffprobe sha256sum stat awk find python3 timeout; do
+    command -v "$c" >/dev/null 2>&1 || die "缺少命令: $c" 3
+  done
+  command -v "$ADB" >/dev/null 2>&1 || die "找不到 adb（可设置 ADB 环境变量）" 3
+
+  local a f
+  for a in "${FILES[@]}"; do
+    if [ -d "$a" ]; then
+      while IFS= read -r -d '' f; do list+=("$f"); done < <(find "$a" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.m4v' -o -iname '*.mov' \) -print0 | sort -z)
+    elif [ -f "$a" ]; then
+      list+=("$a")
+    else
+      warn "不存在，跳过: $a"
+    fi
+  done
+  [ ${#list[@]} -gt 0 ] || die "没有可处理的视频文件" 3
+
+  if ensure_connected; then
+    ONLINE=1
+    say "手表已连接: $SERIAL"
+    if [ "$DRY" -eq 0 ]; then adbw shell "mkdir -p $(rq "$DEST")" >/dev/null || die "无法创建 $DEST"; fi
+    FREE_MB=$(free_mb)
+    [[ $FREE_MB =~ ^[0-9]+$ ]] || die "无法读取手表剩余空间"
+    say "手表 $DEST 可用空间: ${FREE_MB} MB"
+  elif [ "$DRY" -eq 1 ]; then
+    warn "手表未连接，仅做本地检查"
+  else
+    exit 2
+  fi
+
+  trap on_int INT TERM
+  local ok=0 skip=0 fail=0 n=0 total=${#list[@]} src rc tries
+  for src in "${list[@]}"; do
+    n=$((n+1))
+    process "$src" "$n/$total"; rc=$?
+    tries=0
+    while [ "$rc" -eq 3 ] && [ "$tries" -lt 3 ]; do
+      tries=$((tries+1))
+      warn "  连接中断，第 $tries 次重连后重试本文件..."
+      sleep 10
+      ensure_connected || continue
+      process "$src" "$n/$total"; rc=$?
+    done
+    if [ "$rc" -eq 3 ]; then
+      say ""
+      warn "手表连接反复中断，已停止（成功 $ok，跳过 $skip，失败 $fail）。请确认手表无线调试仍开启、电脑与手表在同一 Wi-Fi；若连接端口已变，用 WATCH_SERIAL=IP:新端口 指定。然后重新运行同一命令，已存在的文件会自动跳过。"
+      exit 2
+    fi
+    case $rc in 0) ok=$((ok+1)) ;; 2) skip=$((skip+1)) ;; *) fail=$((fail+1)) ;; esac
+  done
+  say ""
+  if [ "$DRY" -eq 1 ]; then say "dry-run 完成：检查了 $total 个文件，未传输任何内容。"; exit 0; fi
+  say "结束：成功 $ok，跳过 $skip，失败 $fail。手表目录: $DEST"
+  [ "$fail" -eq 0 ]
+}
+
+main "$@"
