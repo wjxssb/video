@@ -3,11 +3,14 @@
 #  1) a placeholder left by THIS run after a lost reply is reclaimed and the file transferred
 #  2) a placeholder of another run (different marker) and a 0-byte foreign file are left alone
 #  3) --rename retry: an identical earlier "(2)" copy is reindexed, not copied a third time
+#  4) cleanup deletes only directories whose .owner proves they are this run's; dry-run is read-only
+#  5-9) special file names, empty targets, --rename across gaps, backslashes
 set -uo pipefail
 T=${1:?local test dir}
 A=$HOME/.local/bin/adb
 S=${WATCH_SERIAL:-192.168.1.193:32769}
-D=/sdcard/Download/wt-recovery
+# a fresh folder per run, so leftovers of an earlier run (files or media-index rows) cannot interfere
+D=/sdcard/Download/wt-recovery-$$-$RANDOM
 W=$(cd "$(dirname "$0")/.." && pwd)/tools/watch-transfer
 on() { "$A" -s "$S" shell "$1" </dev/null | tr -d '\r'; }
 pass=0 fail=0
@@ -16,11 +19,20 @@ check() { if eval "$2"; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $
 on "rm -rf $D; mkdir -p $D"
 f="$T/plain test.mp4"
 
-# 1) same run id => our placeholder: simulate with a fixed RUNID shared by "previous" attempt
-rid="test-run-1"
-on "printf '%s\n' 'watch-transfer reservation $rid' > '$D/plain test.mp4'"
-out=$(RUNID_OVERRIDE=$rid WATCH_DEST=$D "$W" "$f" 2>&1)
-check "own placeholder reclaimed and file transferred" '[ "$(on "stat -c %s \"$D/plain test.mp4\"")" = "$(stat -c %s "$f")" ]'
+# Function-level helper: load watch-transfer without running main, as one run with a known marker
+# (the tool itself only ever uses a fresh 128-bit random run id).
+fn() { # marker, then commands using the tool's functions
+  local marker=$1; shift
+  ( set +u; source "$W"; RUNID=$marker; PLACEHOLDER="watch-transfer reservation $marker"
+    SERIAL=$S; DEST=$D; ONLINE=1; DRY=0; eval "$*" )
+}
+
+# 1) a placeholder this run left after a lost reply is recognised and reclaimed, then the name is free
+on "printf '%s\n' 'watch-transfer reservation run-1' > '$D/plain test.mp4'"
+r=$(fn run-1 'name_taken "$DEST/plain test.mp4"')
+check "own placeholder reclaimed, name free again" '[ "$r" = no ] && [ "$(on "ls \"$D\" | grep -c \"^plain test.mp4$\"")" = 0 ]'
+out=$(WATCH_DEST=$D "$W" "$f" 2>&1)
+check "file transferred after reclaim" '[ "$(on "stat -c %s \"$D/plain test.mp4\"")" = "$(stat -c %s "$f")" ]'
 
 # 2) foreign placeholder text and an empty foreign file are not touched
 on "rm -f '$D/plain test.mp4'; printf '%s\n' 'watch-transfer reservation someone-else' > '$D/plain test.mp4'; : > '$D/empty.mp4'"
@@ -37,19 +49,34 @@ on "rm -f '$D/plain test.mp4'; echo different > '$D/plain test.mp4'"
 # the bug arises: written under a hidden name, then renamed (MediaStore leaves it pending).
 "$A" -s "$S" push "$f" "$D/.seed.part" </dev/null >/dev/null
 on "mv '$D/.seed.part' '$D/plain test (2).mp4'"
-check "(2) starts unindexed" '! on "content query --uri content://media/external/video/media --projection is_pending --where \"_data LIKE '"'"'%/wt-recovery/plain test (2).mp4'"'"'\"" | grep -q is_pending=0'
+check "(2) starts unindexed" '! on "content query --uri content://media/external/video/media --projection is_pending --where \"_data LIKE '"'"'%${D#/sdcard}/plain test (2).mp4'"'"'\"" | grep -q is_pending=0'
 out2=$(WATCH_DEST=$D "$W" --rename "$f" 2>&1)
 check "rename retry reindexes (2), no (3)" '[ "$(on "ls \"$D\" | grep -c \"(3)\"")" = 0 ] && echo "$out2" | grep -q "plain test (2).mp4，确认媒体库收录"'
-check "(2) indexed again" 'on "content query --uri content://media/external/video/media --projection is_pending --where \"_data LIKE '"'"'%/wt-recovery/plain test (2).mp4'"'"'\"" | grep -q is_pending=0'
+check "(2) indexed again" 'on "content query --uri content://media/external/video/media --projection is_pending --where \"_data LIKE '"'"'%${D#/sdcard}/plain test (2).mp4'"'"'\"" | grep -q is_pending=0'
 check "original different file untouched" '[ "$(on "cat \"$D/plain test.mp4\"")" = different ]'
 check "no staging dirs left" '[ "$(on "ls -a $D | grep -c watch-transfer")" = 0 ]'
 
-# 4) a directory that only matches this run's name pattern but was not created by it survives
-rid="test-run-4"
-on "mkdir -p '$D/.watch-transfer.$rid.backup' && echo keep > '$D/.watch-transfer.$rid.backup/video.mp4'"
-cp "$f" "$T/r4.mp4"; out=$(RUNID_OVERRIDE=$rid WATCH_DEST=$D "$W" "$T/r4.mp4" 2>&1); rm -f "$T/r4.mp4"
-check "foreign same-pattern directory survives" '[ "$(on "cat \"$D/.watch-transfer.$rid.backup/video.mp4\"")" = keep ]'
-check "own staging dir removed" '[ "$(on "ls -a $D | grep -c \"watch-transfer.$rid\"")" = 1 ]'
+# 4) cleanup removes only directories proven to be this run's: a directory whose .owner carries a
+#    different marker, and one without .owner, both survive even if listed for cleanup
+on "mkdir -p '$D/.watch-transfer.x.other' '$D/.watch-transfer.x.nomark' '$D/.watch-transfer.x.mine' && echo keep > '$D/.watch-transfer.x.other/video.mp4' && printf '%s\n' 'watch-transfer reservation someone-else' > '$D/.watch-transfer.x.other/.owner' && echo keep > '$D/.watch-transfer.x.nomark/video.mp4' && printf '%s\n' 'watch-transfer reservation run-4' > '$D/.watch-transfer.x.mine/.owner'"
+fn run-4 'STAGES_TRIED=("$DEST/.watch-transfer.x.other" "$DEST/.watch-transfer.x.nomark" "$DEST/.watch-transfer.x.mine"); cleanup_run_leftovers'
+check "foreign-marker directory survives" '[ "$(on "cat \"$D/.watch-transfer.x.other/video.mp4\"")" = keep ]'
+check "unmarked directory survives" '[ "$(on "cat \"$D/.watch-transfer.x.nomark/video.mp4\"")" = keep ]'
+check "own marked directory removed" '[ "$(on "ls -a $D | grep -c \"watch-transfer.x.mine\"")" = 0 ]'
+on "rm -rf '$D/.watch-transfer.x.other' '$D/.watch-transfer.x.nomark'"
+
+# 4b) a real run leaves no staging directory behind
+cp "$f" "$T/r4.mp4"; out=$(WATCH_DEST=$D "$W" "$T/r4.mp4" 2>&1); rm -f "$T/r4.mp4"
+check "real run leaves no staging dir" '[ "$(on "ls -a $D | grep -c watch-transfer")" = 0 ]'
+
+# 4d) a real run leaves no media-index row for its (deleted) staging directory
+check "no index row for staging dirs" '! on "content query --uri content://media/external/file --projection _data --where \"_data LIKE '"'"'%${D#/sdcard}/.watch-transfer.%'"'"'\"" | grep -q "watch-transfer\.[0-9]"'
+
+# 4c) --dry-run is read-only: even this run's own placeholder marker is left in place
+on "printf '%s\n' 'watch-transfer reservation run-4c' > '$D/dry.mp4'"
+fn run-4c 'DRY=1; name_taken "$DEST/dry.mp4"' >/dev/null
+check "dry-run does not reclaim" '[ "$(on "cat \"$D/dry.mp4\"")" = "watch-transfer reservation run-4c" ]'
+on "rm -f '$D/dry.mp4'"
 
 # 5) file names with URI-special characters (# % space) are indexed
 cp "$f" "$T/a#b %d.mp4"; out=$(WATCH_DEST=$D "$W" "$T/a#b %d.mp4" 2>&1); rm -f "$T/a#b %d.mp4"
@@ -79,6 +106,16 @@ check "rename finds (3) with original name gone" 'echo "$out" | grep -q "plain t
 cp "$f" "$T/back\\slash.mp4"; out=$(WATCH_DEST=$D "$W" "$T/back\\slash.mp4" 2>&1); rm -f "$T/back\\slash.mp4"
 check "backslash name verified and saved as back_slash.mp4" 'echo "$out" | grep -q "完成：大小与 SHA-256 一致" && [ "$(on "stat -c %s \"$D/back_slash.mp4\"")" = "$(stat -c %s "$f")" ]'
 
-on "rm -rf $D; content delete --uri content://media/external/file --where \"_data LIKE '%/Download/wt-recovery%'\"" >/dev/null
+# Remove the test folder, then the media-index rows it left behind (the index keeps rows of deleted
+# folders). Deleting a row also deletes its file, so a row is removed only when its path no longer
+# exists, and only inside this run's own test folder.
+on "rm -rf $D" >/dev/null
+real=/storage/emulated/0${D#/sdcard}
+on "content query --uri content://media/external/file --projection _data --where \"_data LIKE '$real%'\"" |
+  grep -o '_data=.*' | sed 's/^_data=//' | sort -r | while IFS= read -r p; do
+    case "$p" in "$real"|"$real"/*) ;; *) continue ;; esac
+    [ "$(on "if [ -e '$p' ]; then echo yes; else echo no; fi")" = no ] &&
+      on "content delete --uri content://media/external/file --where \"_data='$p'\"" >/dev/null
+  done
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

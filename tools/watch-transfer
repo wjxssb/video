@@ -16,7 +16,9 @@ if [ -z "$ADB" ]; then
 fi
 
 TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_STAGE="" CUR_RESERVED="" reason=""
-RUNID=${RUNID_OVERRIDE:-"$(date +%s)-$$-$RANDOM$RANDOM"}  # 本次运行的唯一编号（RUNID_OVERRIDE 仅供测试）
+# 本次运行的唯一编号：含 128 位随机数，暂存目录的 .owner 和目标占位都写它，
+# 所以别的运行、别的程序留下的东西不可能带有同样的标记
+RUNID="$(date +%s)-$$-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 PLACEHOLDER="watch-transfer reservation $RUNID"
 STAGES_TRIED=()
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
@@ -24,7 +26,7 @@ V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 say()  { printf '%s\n' "$*"; }
 warn() { printf '警告: %s\n' "$*" >&2; }
 die()  { printf '错误: %s\n' "$1" >&2; exit "${2:-1}"; }
-adbw() { "$ADB" -s "$SERIAL" "$@"; }
+adbw() { "$ADB" -s "$SERIAL" "$@" </dev/null; } # adb 不读取调用方的标准输入（循环、交互提示不受影响）
 rq()   { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # 远端 shell 的单引号转义
 
 usage() {
@@ -230,6 +232,18 @@ on_int() {
 # mkdir 失败（目录原本就在）时不会写入 .owner，所以别人的目录永远不会被删除。
 remove_owned_stage() { # 远端目录
   adbw shell "d=$(rq "$1"); if [ -f \"\$d/.owner\" ] && [ \"\$(cat \"\$d/.owner\")\" = $(rq "$PLACEHOLDER") ]; then rm -rf \"\$d\"; fi" </dev/null >/dev/null 2>&1
+  forget_stage_row "$1"
+}
+
+# 媒体库会保留已删除暂存目录的记录。删除记录会连带删除文件，所以只在该路径确认已不存在时，
+# 才删除这一条、名字正是本次暂存目录的记录。
+forget_stage_row() { # 远端暂存目录
+  local dir real
+  case ${1##*/} in .watch-transfer.*) ;; *) return 0 ;; esac
+  dir=$(adbw shell "readlink -f $(rq "${1%/*}")" 2>/dev/null | tr -d '\r')
+  [ -n "$dir" ] || return 0
+  real="$dir/${1##*/}"
+  adbw shell "if [ ! -e $(rq "$real") ]; then content delete --uri content://media/external/file --where $(rq "_data='${real//\'/\'\'}'"); fi" >/dev/null 2>&1
 }
 
 # 只清理本次运行在手表上创建的东西：本次的暂存目录，以及内容仍是本次占位标记的目标名。
@@ -322,6 +336,7 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
     if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
     remote_cleanup; warn "  无法放入最终位置，已清理本次的暂存文件和占位"; return 1
   fi
+  forget_stage_row "$stage"
   CUR_STAGE="" CUR_RESERVED=""
   media_index "$final" || return $?
 }
@@ -564,4 +579,5 @@ main() {
   [ "$fail" -eq 0 ]
 }
 
-main "$@"
+# 被 source（测试加载函数）时不执行；直接运行时才进入 main
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
