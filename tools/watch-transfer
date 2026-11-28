@@ -298,8 +298,12 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
       NOMARK)
         warn "  手表上新建的暂存目录 $stage 写不进标记文件，也没能删除；它是本次建的空目录，可在手表上删除"; return 1 ;;
     esac
-    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
-    warn "  无法在手表上创建暂存目录"; return 1
+    # 回复丢失：无法确定 $stage 是否已建成、标记是否写入。结束时的清理只删带本次标记的目录，
+    # 没有标记的空目录不会被删，所以把确切路径告诉用户
+    if ! device_ready; then
+      warn "  手表连接中断，本文件未完成。若手表上存在空目录 $stage，它是本次留下的，可以删除"; return 3
+    fi
+    warn "  无法在手表上创建暂存目录（若存在空目录 $stage，可以删除）"; return 1
   fi
   CUR_STAGE=$stage
   tmp=$stage/data
