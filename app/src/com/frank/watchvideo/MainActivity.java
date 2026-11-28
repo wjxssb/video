@@ -55,8 +55,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String TAG = "WatchVideo";
     private static final int REQ_MEDIA = 1;
     private static final int ROTARY_STEP_MS = 5_000;
-    private static final long SEEK_WATCHDOG_MS = 1500;
-    private static final long SEEK_MATCH_MS = 5000;
+    private static final long SEEK_HOLD_MS = 1200;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     /** One thread for blocking player work (open file, release decoder), kept in order. */
@@ -93,10 +92,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long pendingSeekMs;
     private long seekTarget = -1;
     private long seekTargetAt;
-    private boolean seekInFlight;
-    private long issuedSeek;
-    private long queuedSeek = -1;
-    private int queuedMode;
     private boolean scrubActive;
     private boolean resumeAfterScrub;
     private long scrubPreviewTarget;
@@ -297,6 +292,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void showStatus(String title, String body, String action, Runnable onAction) {
         releasePlayer();
         closeDrawerImmediately();
+        overlay.clearLock(); // a lock left on a hidden player would trap back and taps
         overlay.setControlsShown(false);
         overlay.setVisibility(View.GONE);
         surface.setVisibility(View.INVISIBLE);
@@ -552,7 +548,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             ui.post(() -> {
                 if (gen != openGen || player != mp) return; // superseded; already handed to release
                 if (!opened) {
-                    overlay.showBubble("无法打开此视频", 0);
+                    failOpen();
                     return;
                 }
                 try {
@@ -561,7 +557,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     mp.prepareAsync();
                 } catch (IllegalStateException e) {
                     Log.w(TAG, "prepare failed", e);
-                    overlay.showBubble("无法打开此视频", 0);
+                    failOpen();
                 }
             });
         });
@@ -575,16 +571,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         mp.setOnErrorListener((p, what, extra) -> {
             Log.w(TAG, "playback error what=" + what + " extra=" + extra);
             if (p != player) return true;
-            prepared = false;
-            wantPlay = false;
+            saveCurrentPosition();
+            prepared = false; // in the Error state: discardPlayer must only release it
             ui.removeCallbacks(ticker);
             resetSeekState();
+            discardPlayer(); // a failed player is never reused; play() opens the video again
+            wantPlay = false;
             abandonFocus();
             overlay.setPlaying(false);
             overlay.showBubble("无法播放此视频", 0);
             return true;
         });
-        mp.setOnSeekCompleteListener(p -> onSeekCallback());
         mp.setOnVideoSizeChangedListener((p, w, h) -> {
             if (w > 0 && h > 0 && (w != videoW || h != videoH)) {
                 videoW = w;
@@ -593,6 +590,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         });
         return mp;
+    }
+
+    /** Opening failed: drop the player so that play() or picking the video retries the open. */
+    private void failOpen() {
+        discardPlayer();
+        wantPlay = false;
+        overlay.setPlaying(false);
+        overlay.showBubble("无法打开此视频", 0);
     }
 
     /** Silences the current player at once and releases it on the media thread. */
@@ -647,8 +652,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void play() {
-        if (player == null || !prepared) {
-            wantPlay = true;
+        if (player == null) {
+            // no player (released, or the last open failed): open the current video again
+            if (started && surfaceReady && current >= 0 && current < videos.size()) {
+                openVideo(current, true);
+            } else {
+                wantPlay = true;
+            }
+            return;
+        }
+        if (!prepared) {
+            wantPlay = true; // still opening; onPrepared starts it
             return;
         }
         if (audio.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
@@ -688,10 +702,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return player != null && prepared ? player.getCurrentPosition() : 0;
     }
 
-    /** Until the decoder confirms the seek (with a safety limit if it never answers). */
+    /** During a dial gesture, and briefly after any seek request. */
     private boolean holdingSeekTarget() {
-        return seekTarget >= 0 && (scrubActive || seekInFlight
-                || System.currentTimeMillis() - seekTargetAt < 1000);
+        return seekTarget >= 0 && (scrubActive || System.currentTimeMillis() - seekTargetAt < SEEK_HOLD_MS);
     }
 
     /** Saves the target of a seek still in progress, not the spot the decoder is leaving. */
@@ -721,8 +734,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /**
-     * At most one seek is in the decoder at a time; while it runs only the newest request is
-     * kept, so dragging never builds a backlog. The target is shown until the seek lands.
+     * Every seek goes straight to the player; the player itself drops a pending seek when a
+     * newer one arrives, and the callers keep the rate low (dial previews are debounced, buttons
+     * are single key-frame seeks). Nothing here waits for a seek-complete callback, because the
+     * player may merge seeks and answer only once: no lost or late callback can stall seeking.
+     * The requested target is shown and used as the base for the next relative seek for a short
+     * time, so repeated presses add up exactly even before the decoder has landed.
      */
     private void seekTo(long target, int mode) {
         if (player == null || !prepared) return;
@@ -731,60 +748,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         seekTarget = target;
         seekTargetAt = System.currentTimeMillis();
         overlay.setProgress(target, dur);
-        if (seekInFlight) {
-            queuedSeek = target;
-            queuedMode = mode;
-            return;
-        }
-        issueSeek(target, mode);
-    }
-
-    private void issueSeek(long target, int mode) {
-        seekInFlight = true;
-        issuedSeek = target;
-        ui.removeCallbacks(seekWatchdog);
-        ui.postDelayed(seekWatchdog, SEEK_WATCHDOG_MS);
         player.seekTo(target, mode);
     }
 
-    /** Decoder callback: accepted only if it landed near the seek actually in flight. */
-    private void onSeekCallback() {
-        if (player == null || !prepared || !seekInFlight) return;
-        // Key-frame seeks land up to one key-frame interval (about 3 s here) away from the
-        // target. A callback far from it belongs to an earlier seek that the watchdog already
-        // gave up on; taking it for the current one would let the next seek overlap.
-        if (Math.abs(player.getCurrentPosition() - issuedSeek) > SEEK_MATCH_MS) return;
-        onSeekComplete();
-    }
-
-    private void onSeekComplete() {
-        ui.removeCallbacks(seekWatchdog);
-        if (player == null || !prepared) return;
-        if (queuedSeek >= 0) {
-            long next = queuedSeek;
-            queuedSeek = -1;
-            issueSeek(next, queuedMode);
-            return;
-        }
-        seekInFlight = false;
-        if (!scrubActive) seekTarget = -1;
-    }
-
-    /**
-     * The decoder can merge overlapping seeks and answer only once (for example a seek issued
-     * while the resume seek after opening is still running). Without this, the in-flight flag
-     * would stay set and every later seek would wait forever: seeking looked frozen.
-     */
-    private final Runnable seekWatchdog = () -> {
-        Log.w(TAG, "seek completion missing; continuing");
-        onSeekComplete();
-    };
-
     private void resetSeekState() {
         ui.removeCallbacks(scrubPreview);
-        ui.removeCallbacks(seekWatchdog);
-        seekInFlight = false;
-        queuedSeek = -1;
         seekTarget = -1;
         scrubActive = false;
         resumeAfterScrub = false;

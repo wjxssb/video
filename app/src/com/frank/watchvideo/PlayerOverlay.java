@@ -324,6 +324,17 @@ final class PlayerOverlay extends View {
         listener.onLockChanged(lock);
     }
 
+    /** Unlock silently (no bubble, no haptics), e.g. when the player is replaced by a status page. */
+    void clearLock() {
+        if (!locked) return;
+        locked = false;
+        removeCallbacks(hideLockIcons);
+        if (lockAnim != null) lockAnim.cancel();
+        lockIcons = 0f;
+        listener.onLockChanged(false);
+        invalidate();
+    }
+
     private void revealLockIcons() {
         animateLockIcons(true);
         removeCallbacks(hideLockIcons);

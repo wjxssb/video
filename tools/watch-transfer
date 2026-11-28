@@ -15,7 +15,7 @@ if [ -z "$ADB" ]; then
   if [ -x "$HOME/.local/bin/adb" ]; then ADB=$HOME/.local/bin/adb; else ADB=adb; fi
 fi
 
-TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_TMP=""
+TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_STAGE="" CUR_RESERVED="" reason=""
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 
 say()  { printf '%s\n' "$*"; }
@@ -172,73 +172,92 @@ cache_path() { # 源文件 输出文件名 → 打印缓存路径
   printf '%s\n' "$out"
 }
 
-cache_build() { # 命令(transcode|remux) 源文件 目标：写进独有的临时文件，成功后不覆盖地改名
+transcode_ok() { # 转码副本有视频流且符合手表解码上限（会设置 reason）
+  reason=""
+  probe "$1" || return 1
+  reason=$(problems)
+  [ -z "$reason" ]
+}
+
+cache_build() { # 命令(transcode|remux) 源文件 目标 → 打印实际可用的副本路径
+  # 写进 mktemp 建的独有文件。目标已被占用（另一个进程刚建好，或是一份无效的旧副本）时
+  # 不替换它，直接使用这份新建的独有文件；调用方随后会校验实际选中的文件。
   local tool=$1 src=$2 out=$3 tmp
-  tmp=$(mktemp -- "${out%/*}/.build.XXXXXXXX.part") || return 1
-  if ! "$tool" "$src" "$tmp"; then rm -f -- "$tmp"; return 1; fi
-  mv -n -- "$tmp" "$out"
-  rm -f -- "$tmp" # 只剩下另一个进程已先建好同一副本时的多余文件
-  [ -s "$out" ]
+  tmp=$(mktemp -- "${out%/*}/.build.XXXXXXXX.mp4") || return 1
+  if ! "$tool" "$src" "$tmp" >&2; then rm -f -- "$tmp"; return 1; fi
+  mv -n -- "$tmp" "$out" 2>/dev/null # 目标已占用时 GNU mv 会提示“不替换”，属预期情况
+  if [ -e "$tmp" ]; then printf '%s\n' "$tmp"; else printf '%s\n' "$out"; fi
 }
 
 on_int() {
-  if [ -n "$CUR_TMP" ]; then adbw shell "rm -f $(rq "$CUR_TMP")" >/dev/null 2>&1; fi
-  printf '\n已中断。未完成的临时文件已清理，已完成的文件保持不变。\n' >&2
+  remote_cleanup
+  printf '\n已中断。本次的临时文件已清理，手表和电脑上已有的文件保持不变。\n' >&2
   exit 130
 }
 
-push_verified() { # 本地源文件 远端最终路径：先传临时文件，校验大小与 SHA-256 后才改名
-  local src=$1 final=$2 tmp lsize lsha rsize rsha res n
+# 只清理本次运行在手表上创建的东西：私有暂存目录，以及仍是 0 字节占位的目标名。
+remote_cleanup() {
+  if [ -n "$CUR_STAGE" ]; then adbw shell "rm -rf $(rq "$CUR_STAGE")" </dev/null >/dev/null 2>&1; fi
+  if [ -n "$CUR_RESERVED" ]; then
+    adbw shell "if [ -f $(rq "$CUR_RESERVED") ] && [ ! -s $(rq "$CUR_RESERVED") ]; then rm -f $(rq "$CUR_RESERVED"); fi" </dev/null >/dev/null 2>&1
+  fi
+  CUR_STAGE="" CUR_RESERVED=""
+}
+
+push_verified() { # 本地源文件 远端最终路径：传到私有暂存目录，校验后再放到不会覆盖任何文件的目标名
+  local src=$1 final=$2 stage tmp lsize lsha rsize rsha res n
   lsize=$(stat -c %s "$src") || return 1
   lsha=$(sha256sum "$src" | cut -d' ' -f1) || return 1
-  # 每次运行用自己独有、事先确认不存在的临时名：只会删除本次创建的文件，
-  # 不会碰到手表上已有的同名文件或另一个同时运行的传输。
+  # 1) 私有暂存目录：mkdir 在名字已存在时失败（原子操作），所以这个目录只属于本次运行，
+  #    传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个同时运行的传输。
   for n in 1 2 3 4 5 6 7 8; do
-    tmp="${final%/*}/.${final##*/}.wt$$-$RANDOM$RANDOM.part"
-    res=$(adbw shell "if [ -e $(rq "$tmp") ]; then echo USED; else echo FREE; fi" 2>/dev/null | tr -d '\r')
+    stage="${final%/*}/.watch-transfer.$$.$RANDOM$RANDOM"
+    res=$(adbw shell "mkdir $(rq "$stage") 2>/dev/null && echo MADE || echo USED" </dev/null 2>/dev/null | tr -d '\r')
     [ "$res" = USED ] || break
   done
-  if [ "$res" != FREE ]; then
+  if [ "$res" != MADE ]; then
     if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
-    warn "  无法在手表上找到可用的临时文件名"; return 1
+    warn "  无法在手表上创建暂存目录"; return 1
   fi
-  CUR_TMP=$tmp
-  if ! adbw push "$src" "$tmp"; then
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
+  CUR_STAGE=$stage
+  tmp=$stage/data
+  if ! adbw push "$src" "$tmp" </dev/null; then
+    remote_cleanup
     if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
     warn "  传输失败"; return 1
   fi
-  rsize=$(adbw shell "stat -c %s $(rq "$tmp")" 2>/dev/null | tr -d '\r')
+  rsize=$(adbw shell "stat -c %s $(rq "$tmp")" </dev/null 2>/dev/null | tr -d '\r')
   if [ -z "$rsize" ]; then
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
-    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
-    warn "  无法读取手表端文件大小，已丢弃临时文件"; return 1
+    if ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
+    remote_cleanup; warn "  无法读取手表端文件大小，已丢弃本次的暂存文件"; return 1
   fi
   if [ "$rsize" != "$lsize" ]; then
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
-    warn "  大小不一致：本地 $lsize 字节，手表 ${rsize:-未知} 字节"; return 1
+    remote_cleanup; warn "  大小不一致：本地 $lsize 字节，手表 $rsize 字节"; return 1
   fi
   say "  校验 SHA-256（手表端计算）..."
-  rsha=$(adbw shell "sha256sum $(rq "$tmp")" 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
+  rsha=$(adbw shell "sha256sum $(rq "$tmp")" </dev/null 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
   if [ -z "$rsha" ]; then
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
-    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
-    warn "  无法获取手表端 SHA-256，已丢弃临时文件"; return 1
+    if ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
+    remote_cleanup; warn "  无法获取手表端 SHA-256，已丢弃本次的暂存文件"; return 1
   fi
   if [ "$rsha" != "$lsha" ]; then
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
-    warn "  SHA-256 不一致，已丢弃临时文件"; return 1
+    remote_cleanup; warn "  SHA-256 不一致，已丢弃本次的暂存文件"; return 1
   fi
-  # mv -n（toybox）：目标已存在时不替换，临时文件原样留下。即使检查之后有别的程序
-  # 抢先建了同名文件，也不会被覆盖；改名后临时文件还在，就说明目标被占用了。
-  res=$(adbw shell "mv -n $(rq "$tmp") $(rq "$final"); if [ -e $(rq "$tmp") ]; then echo EXISTS; elif [ -e $(rq "$final") ]; then echo OK; else echo LOST; fi" 2>/dev/null | tr -d '\r')
+  # 2) 独占目标名：set -C（noclobber）用 O_EXCL 创建 0 字节占位，名字已存在就失败（原子操作）。
+  #    占位成功后，这个名字归本次运行所有，再把暂存文件改名替换的只是自己的空占位；
+  #    任何先存在的文件、别的程序或另一个传输建的同名文件都不会被替换。
+  res=$(adbw shell "if ( set -C; : > $(rq "$final") ) 2>/dev/null; then echo RESERVED; else echo EXISTS; fi" </dev/null 2>/dev/null | tr -d '\r')
+  if [ "$res" != RESERVED ]; then
+    if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
+    remote_cleanup; warn "  目标名已被占用，未放入（手表上已有的文件未改动）"; return 1
+  fi
+  CUR_RESERVED=$final
+  res=$(adbw shell "mv -f $(rq "$tmp") $(rq "$final") && rmdir $(rq "$stage") && echo OK" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != OK ]; then
-    if [ -z "$res" ] && ! device_ready; then CUR_TMP=""; warn "  手表连接中断，本文件未完成"; return 3; fi
-    [ "$res" = EXISTS ] && adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
-    CUR_TMP=""
-    warn "  无法放入最终位置（$res），已丢弃本次的临时文件，手表上已有的文件未改动"; return 1
+    if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
+    remote_cleanup; warn "  无法放入最终位置，已清理本次的暂存文件和占位"; return 1
   fi
-  CUR_TMP=""
+  CUR_STAGE="" CUR_RESERVED=""
   media_index "$final" || return $?
 }
 
@@ -308,15 +327,14 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     else say "  [dry-run] 将原样传输"; fi
   elif [ "$do_tc" -eq 1 ]; then
     work=$(cache_path "$src" "$name.mp4") || return 1
-    if [ -s "$work" ]; then
+    if [ -s "$work" ] && transcode_ok "$work"; then
       say "  使用已有转码副本: $work"
     else
-      say "  转码中 → $work"
-      cache_build transcode "$src" "$work" || { warn "  转码失败"; return 1; }
+      say "  转码中…"
+      work=$(cache_build transcode "$src" "$work") || { warn "  转码失败"; return 1; }
     fi
-    probe "$work" || { warn "  转码结果没有视频流"; return 1; }
-    reason=$(problems)
-    [ -z "$reason" ] || { warn "  转码后仍不兼容: $reason"; return 1; }
+    # 校验实际要传的这一份
+    if ! transcode_ok "$work"; then warn "  转码结果不可用: ${reason:-没有视频流}"; return 1; fi
     size_mb=$(( $(stat -c %s "$work") / 1048576 ))
     say "  转码完成（${size_mb} MB），原文件未改动"
   elif is_fragmented "$src"; then
@@ -325,11 +343,13 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     say "  分段式 MP4，手表上无法快进：无损重新封装（不转码）"
     if [ "$DRY" -eq 0 ]; then
       work=$(cache_path "$src" "$base") || return 1
-      if [ -s "$work" ] && ! is_fragmented "$work"; then
+      if [ -s "$work" ] && probe "$work" && ! is_fragmented "$work"; then
         say "  使用已有重新封装副本: $work"
       else
-        cache_build remux "$src" "$work" || { warn "  重新封装失败"; return 1; }
+        work=$(cache_build remux "$src" "$work") || { warn "  重新封装失败"; return 1; }
       fi
+      # 校验实际要传的这一份
+      if ! probe "$work" || is_fragmented "$work"; then warn "  重新封装结果不可用"; return 1; fi
       size_mb=$(( $(stat -c %s "$work") / 1048576 ))
     fi
   fi
