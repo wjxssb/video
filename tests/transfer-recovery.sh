@@ -70,6 +70,15 @@ on "rm -f '$D/plain test (2).mp4'"
 out=$(WATCH_DEST=$D "$W" --rename "$f" 2>&1)
 check "rename finds (3) across a gap" 'echo "$out" | grep -q "plain test (3).mp4，确认媒体库收录" && [ "$(on "ls \"$D\" | grep -c \"plain test (2)\"")" = 0 ]'
 
+# 8) --rename retry when the original name has disappeared meanwhile: (3) is found, no new copy
+on "rm -f '$D/plain test.mp4'"
+out=$(WATCH_DEST=$D "$W" --rename "$f" 2>&1)
+check "rename finds (3) with original name gone" 'echo "$out" | grep -q "plain test (3).mp4，确认媒体库收录" && [ "$(on "ls \"$D\" | grep -c \"^plain test.mp4$\"")" = 0 ]'
+
+# 9) a local name containing a backslash verifies correctly (hash read from stdin)
+cp "$f" "$T/back\\slash.mp4"; out=$(WATCH_DEST=$D "$W" "$T/back\\slash.mp4" 2>&1); rm -f "$T/back\\slash.mp4"
+check "backslash name verified and saved as back_slash.mp4" 'echo "$out" | grep -q "完成：大小与 SHA-256 一致" && [ "$(on "stat -c %s \"$D/back_slash.mp4\"")" = "$(stat -c %s "$f")" ]'
+
 on "rm -rf $D; content delete --uri content://media/external/file --where \"_data LIKE '%/Download/wt-recovery%'\"" >/dev/null
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

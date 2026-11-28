@@ -180,8 +180,15 @@ same_on_watch() { # 本地文件 手表文件：大小相同时再比 SHA-256（
   lsize=$(stat -c %s -- "$1") || return 1
   rsize=$(adbw shell "stat -c %s $(rq "$2")" </dev/null 2>/dev/null | tr -d '\r')
   [ "$rsize" = "$lsize" ] || return 1
-  rsha=$(adbw shell "sha256sum $(rq "$2")" </dev/null 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
-  [ -n "$rsha" ] && [ "$rsha" = "$(sha256sum -- "$1" | cut -d' ' -f1)" ]
+  rsha=$(remote_sha "$2")
+  [ -n "$rsha" ] && [ "$rsha" = "$(local_sha "$1")" ]
+}
+
+# 摘要都从标准输入计算：sha256sum 遇到含反斜杠或换行的文件名会在输出前加 \，
+# 从标准输入读时输出里不含文件名，只有摘要本身。
+local_sha() { sha256sum < "$1" | cut -d' ' -f1; }
+remote_sha() {
+  adbw shell "sha256sum < $(rq "$1")" </dev/null 2>/dev/null | cut -d' ' -f1 | tr -d '\r'
 }
 
 numbered_names() { # 名称主体 扩展名 → 打印手表目标目录里已存在的 "主体 (数字).扩展名"
@@ -256,7 +263,8 @@ cleanup_run_leftovers() {
 push_verified() { # 本地源文件 远端最终路径：传到私有暂存目录，校验后再放到不会覆盖任何文件的目标名
   local src=$1 final=$2 stage tmp lsize lsha rsize rsha res n
   lsize=$(stat -c %s "$src") || return 1
-  lsha=$(sha256sum "$src" | cut -d' ' -f1) || return 1
+  lsha=$(local_sha "$src") || return 1
+  [ -n "$lsha" ] || return 1
   # 1) 私有暂存目录：mkdir 在名字已存在时失败（原子操作），只有创建成功才写入本次运行的
   #    .owner 标记。传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个传输。
   for n in 1 2 3 4 5 6 7 8; do
@@ -285,7 +293,7 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
     remote_cleanup; warn "  大小不一致：本地 $lsize 字节，手表 $rsize 字节"; return 1
   fi
   say "  校验 SHA-256（手表端计算）..."
-  rsha=$(adbw shell "sha256sum $(rq "$tmp")" </dev/null 2>/dev/null | cut -d' ' -f1 | tr -d '\r')
+  rsha=$(remote_sha "$tmp")
   if [ -z "$rsha" ]; then
     if ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
     remote_cleanup; warn "  无法获取手表端 SHA-256，已丢弃本次的暂存文件"; return 1
@@ -429,21 +437,21 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
       media_index "$DEST/$final" || return $?
       return 0
     fi
+    stem=${final%.*}; ext=${final##*.}
+    if [ "$RENAME" -eq 1 ] && [ "$DRY" -eq 0 ]; then
+      # 先查看所有已存在的 "名称 (数字).扩展名"，不论原名现在是否空着：上次已另存过一份内容
+      # 相同的（重试时），不论编号是几、中间是否有空号，都只补做收录，不再另存
+      while IFS= read -r cand; do
+        [ -n "$cand" ] || continue
+        if same_on_watch "$work" "$DEST/$cand"; then
+          say "  手表上已有内容相同的 $cand，确认媒体库收录"
+          media_index "$DEST/$cand" || return $?
+          return 0
+        fi
+      done < <(numbered_names "$stem" "$ext")
+    fi
     if [ "$exists" = yes ]; then
       if [ "$RENAME" -eq 1 ]; then
-        stem=${final%.*}; ext=${final##*.}
-        # 先查看所有已存在的 "名称 (数字).扩展名"：上次已另存过一份内容相同的（重试时），
-        # 不论编号是几、中间是否有空号，都只补做收录，不再另存
-        if [ "$DRY" -eq 0 ]; then
-          while IFS= read -r cand; do
-            [ -n "$cand" ] || continue
-            if same_on_watch "$work" "$DEST/$cand"; then
-              say "  手表上已有内容相同的 $cand，确认媒体库收录"
-              media_index "$DEST/$cand" || return $?
-              return 0
-            fi
-          done < <(numbered_names "$stem" "$ext")
-        fi
         while :; do
           cand="$stem ($i).$ext"
           [ "$(name_taken "$DEST/$cand")" = yes ] || break
