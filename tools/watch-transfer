@@ -223,10 +223,8 @@ cache_build() { # 命令(transcode|remux) 源文件 目标 → 打印实际可�
 }
 
 on_int() {
-  remote_cleanup
-  cleanup_run_leftovers
-  printf '\n已中断。本次的临时文件已清理，手表和电脑上已有的文件保持不变。\n' >&2
-  exit 130
+  printf '\n已中断。手表和电脑上已有的文件保持不变。\n' >&2
+  exit 130 # 收尾由 EXIT 陷阱完成
 }
 
 # 删除一个暂存目录，前提是它里面的 .owner 正好是本次运行的标记，也就是确实由本次运行创建：
@@ -268,11 +266,29 @@ name_taken() { # 远端路径 → 打印 yes / no
 
 # 结束时清理本次运行尝试创建过的暂存目录（包括回复在断线中丢失的那些）；
 # 只按记录下来的确切名字逐个处理，并且只删 .owner 证明属于本次运行的目录。
+# 无论以哪种方式结束（正常、断线放弃、出错、中断）都会执行一次；无法确认已删除的目录
+# （例如手表已断开）逐个列出确切路径，方便之后手动删除。
 cleanup_run_leftovers() {
   [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
-  local d
-  for d in "${STAGES_TRIED[@]}"; do remove_owned_stage "$d"; done
+  [ ${#STAGES_TRIED[@]} -gt 0 ] || return 0
+  local d state
+  local -a unsure=()
+  for d in "${STAGES_TRIED[@]}"; do
+    remove_owned_stage "$d"
+    state=$(adbw shell "if [ -e $(rq "$d") ]; then echo LEFT; else echo GONE; fi" 2>/dev/null | tr -d '\r')
+    [ "$state" = GONE ] || unsure+=("$d")
+  done
   STAGES_TRIED=()
+  if [ ${#unsure[@]} -gt 0 ]; then
+    warn "以下是本次运行使用过的暂存目录名，但未能确认已删除（手表可能已断开，或无法证明归属）。请在手表上查看，确认只是传输临时数据后再删除："
+    for d in "${unsure[@]}"; do printf '  %s\n' "$d" >&2; done
+  fi
+}
+
+# 退出时（包括连接反复中断后放弃）总会执行的收尾
+on_exit() {
+  remote_cleanup
+  cleanup_run_leftovers
 }
 
 push_verified() { # 本地源文件 远端最终路径：传到私有暂存目录，校验后再放到不会覆盖任何文件的目标名
@@ -565,6 +581,7 @@ main() {
   fi
 
   trap on_int INT TERM
+  trap on_exit EXIT # 正常结束、断线放弃、出错或中断，都执行同一次收尾
   local ok=0 skip=0 fail=0 n=0 total=${#list[@]} src rc tries
   for src in "${list[@]}"; do
     n=$((n+1))
@@ -584,7 +601,6 @@ main() {
     fi
     case $rc in 0) ok=$((ok+1)) ;; 2) skip=$((skip+1)) ;; *) fail=$((fail+1)) ;; esac
   done
-  cleanup_run_leftovers
   say ""
   if [ "$DRY" -eq 1 ]; then say "dry-run 完成：检查了 $total 个文件，未传输任何内容。"; exit 0; fi
   say "结束：成功 $ok，跳过 $skip，失败 $fail。手表目录: $DEST"
