@@ -159,6 +159,28 @@ remux() { # 源文件 输出：只换封装，音视频数据逐包复制；核�
   [ -n "$a" ] && [ "$a" = "$b" ] || { warn "  重新封装后数据包数量不一致（$a / $b）"; return 1; }
 }
 
+# 缓存副本按源文件身份（真实路径、大小、修改时间）放进各自的子目录：同名的不同视频不会互相
+# 覆盖，源文件改动后自动重做，缓存目录里的文件被当作输入时也绝不会被覆盖。
+cache_path() { # 源文件 输出文件名 → 打印缓存路径
+  local real key dir out
+  real=$(realpath -e -- "$1") || return 1
+  key=$(printf '%s\n%s\n%s' "$real" "$(stat -c %s -- "$real")" "$(stat -c %Y -- "$real")" | sha256sum | cut -c1-16)
+  dir=$CACHE/$key
+  mkdir -p -- "$dir" || return 1
+  out=$dir/$2
+  if [ "$(realpath -m -- "$out")" = "$real" ]; then warn "  缓存路径与源文件相同，拒绝写入"; return 1; fi
+  printf '%s\n' "$out"
+}
+
+cache_build() { # 命令(transcode|remux) 源文件 目标：写进独有的临时文件，成功后不覆盖地改名
+  local tool=$1 src=$2 out=$3 tmp
+  tmp=$(mktemp -- "${out%/*}/.build.XXXXXXXX.part") || return 1
+  if ! "$tool" "$src" "$tmp"; then rm -f -- "$tmp"; return 1; fi
+  mv -n -- "$tmp" "$out"
+  rm -f -- "$tmp" # 只剩下另一个进程已先建好同一副本时的多余文件
+  [ -s "$out" ]
+}
+
 on_int() {
   if [ -n "$CUR_TMP" ]; then adbw shell "rm -f $(rq "$CUR_TMP")" >/dev/null 2>&1; fi
   printf '\n已中断。未完成的临时文件已清理，已完成的文件保持不变。\n' >&2
@@ -166,12 +188,21 @@ on_int() {
 }
 
 push_verified() { # 本地源文件 远端最终路径：先传临时文件，校验大小与 SHA-256 后才改名
-  local src=$1 final=$2 tmp lsize lsha rsize rsha res
-  tmp=${final%/*}/.${final##*/}.part
+  local src=$1 final=$2 tmp lsize lsha rsize rsha res n
   lsize=$(stat -c %s "$src") || return 1
   lsha=$(sha256sum "$src" | cut -d' ' -f1) || return 1
+  # 每次运行用自己独有、事先确认不存在的临时名：只会删除本次创建的文件，
+  # 不会碰到手表上已有的同名文件或另一个同时运行的传输。
+  for n in 1 2 3 4 5 6 7 8; do
+    tmp="${final%/*}/.${final##*/}.wt$$-$RANDOM$RANDOM.part"
+    res=$(adbw shell "if [ -e $(rq "$tmp") ]; then echo USED; else echo FREE; fi" 2>/dev/null | tr -d '\r')
+    [ "$res" = USED ] || break
+  done
+  if [ "$res" != FREE ]; then
+    if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
+    warn "  无法在手表上找到可用的临时文件名"; return 1
+  fi
   CUR_TMP=$tmp
-  adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
   if ! adbw push "$src" "$tmp"; then
     adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
     if ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
@@ -198,13 +229,16 @@ push_verified() { # 本地源文件 远端最终路径：先传临时文件，�
     adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1; CUR_TMP=""
     warn "  SHA-256 不一致，已丢弃临时文件"; return 1
   fi
-  res=$(adbw shell "if [ -e $(rq "$final") ]; then echo EXISTS; else mv $(rq "$tmp") $(rq "$final") && echo OK; fi" 2>/dev/null | tr -d '\r')
-  CUR_TMP=""
+  # mv -n（toybox）：目标已存在时不替换，临时文件原样留下。即使检查之后有别的程序
+  # 抢先建了同名文件，也不会被覆盖；改名后临时文件还在，就说明目标被占用了。
+  res=$(adbw shell "mv -n $(rq "$tmp") $(rq "$final"); if [ -e $(rq "$tmp") ]; then echo EXISTS; elif [ -e $(rq "$final") ]; then echo OK; else echo LOST; fi" 2>/dev/null | tr -d '\r')
   if [ "$res" != OK ]; then
-    if [ -z "$res" ] && ! device_ready; then warn "  手表连接中断，本文件未完成"; return 3; fi
-    adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
-    warn "  无法放入最终位置（$res），已丢弃临时文件"; return 1
+    if [ -z "$res" ] && ! device_ready; then CUR_TMP=""; warn "  手表连接中断，本文件未完成"; return 3; fi
+    [ "$res" = EXISTS ] && adbw shell "rm -f $(rq "$tmp")" >/dev/null 2>&1
+    CUR_TMP=""
+    warn "  无法放入最终位置（$res），已丢弃本次的临时文件，手表上已有的文件未改动"; return 1
   fi
+  CUR_TMP=""
   media_index "$final" || return $?
 }
 
@@ -273,13 +307,12 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     elif is_fragmented "$src"; then say "  [dry-run] 分段式 MP4（手表上无法快进），将无损重新封装后传输"
     else say "  [dry-run] 将原样传输"; fi
   elif [ "$do_tc" -eq 1 ]; then
-    mkdir -p "$CACHE"; work=$CACHE/$name.mp4
-    if [ -s "$work" ] && [ "$work" -nt "$src" ]; then
+    work=$(cache_path "$src" "$name.mp4") || return 1
+    if [ -s "$work" ]; then
       say "  使用已有转码副本: $work"
     else
       say "  转码中 → $work"
-      if ! transcode "$src" "$work.part"; then warn "  转码失败"; rm -f "$work.part"; return 1; fi
-      mv -f "$work.part" "$work"
+      cache_build transcode "$src" "$work" || { warn "  转码失败"; return 1; }
     fi
     probe "$work" || { warn "  转码结果没有视频流"; return 1; }
     reason=$(problems)
@@ -291,12 +324,11 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     # 无损重新封装（不重新编码，画质与内容完全不变）为带索引的普通 MP4。
     say "  分段式 MP4，手表上无法快进：无损重新封装（不转码）"
     if [ "$DRY" -eq 0 ]; then
-      mkdir -p "$CACHE"; work=$CACHE/$base
-      if [ -s "$work" ] && [ "$work" -nt "$src" ] && ! is_fragmented "$work"; then
+      work=$(cache_path "$src" "$base") || return 1
+      if [ -s "$work" ] && ! is_fragmented "$work"; then
         say "  使用已有重新封装副本: $work"
       else
-        if ! remux "$src" "$work.part"; then warn "  重新封装失败"; rm -f "$work.part"; return 1; fi
-        mv -f "$work.part" "$work"
+        cache_build remux "$src" "$work" || { warn "  重新封装失败"; return 1; }
       fi
       size_mb=$(( $(stat -c %s "$work") / 1048576 ))
     fi

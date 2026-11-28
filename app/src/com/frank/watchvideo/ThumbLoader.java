@@ -123,10 +123,12 @@ final class ThumbLoader {
         int side = Math.min(src.getWidth(), src.getHeight());
         int x = (src.getWidth() - side) / 2;
         int y = (src.getHeight() - side) / 2;
+        // createBitmap / createScaledBitmap may hand back their input unchanged: recycle only
+        // intermediates that are not the bitmap being returned
         Bitmap cropped = Bitmap.createBitmap(src, x, y, side, side);
         Bitmap scaled = Bitmap.createScaledBitmap(cropped, size, size, true);
-        if (cropped != src) cropped.recycle();
-        if (scaled != src) src.recycle();
+        if (cropped != scaled && cropped != src) cropped.recycle();
+        if (src != scaled) src.recycle();
         return scaled;
     }
 

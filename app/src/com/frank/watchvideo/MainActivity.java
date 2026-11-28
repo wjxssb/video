@@ -56,6 +56,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final int REQ_MEDIA = 1;
     private static final int ROTARY_STEP_MS = 5_000;
     private static final long SEEK_WATCHDOG_MS = 1500;
+    private static final long SEEK_MATCH_MS = 5000;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     /** One thread for blocking player work (open file, release decoder), kept in order. */
@@ -93,6 +94,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long seekTarget = -1;
     private long seekTargetAt;
     private boolean seekInFlight;
+    private long issuedSeek;
     private long queuedSeek = -1;
     private int queuedMode;
     private boolean scrubActive;
@@ -340,6 +342,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             loadAndResume();
             return;
         }
+        // save against the current video while the old list is still in place
+        saveCurrentPosition();
         long keepId = current >= 0 && current < videos.size() ? videos.get(current).id : -1;
         queryVideos();
         int index = -1;
@@ -347,12 +351,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (videos.get(i).id == keepId) index = i;
         }
         if (videos.isEmpty()) {
+            current = -1;
             showEmptyStatus();
         } else if (index >= 0) {
             current = index;
             adapter.setCurrent(index);
         } else {
-            saveCurrentPosition();
+            current = -1; // the playing video is gone; nothing may be saved under the old index
             openVideo(0, false);
         }
     };
@@ -569,12 +574,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         mp.setOnCompletionListener(p -> onCompleted());
         mp.setOnErrorListener((p, what, extra) -> {
             Log.w(TAG, "playback error what=" + what + " extra=" + extra);
+            if (p != player) return true;
             prepared = false;
+            wantPlay = false;
+            ui.removeCallbacks(ticker);
+            resetSeekState();
+            abandonFocus();
             overlay.setPlaying(false);
             overlay.showBubble("无法播放此视频", 0);
             return true;
         });
-        mp.setOnSeekCompleteListener(p -> onSeekComplete());
+        mp.setOnSeekCompleteListener(p -> onSeekCallback());
         mp.setOnVideoSizeChangedListener((p, w, h) -> {
             if (w > 0 && h > 0 && (w != videoW || h != videoH)) {
                 videoW = w;
@@ -654,6 +664,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void pause() {
         wantPlay = false;
+        resumeAfterScrub = false; // focus loss during a dial gesture must not restart playback
         if (player != null && prepared && player.isPlaying()) player.pause();
         overlay.setPlaying(false);
         saveCurrentPosition();
@@ -730,9 +741,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void issueSeek(long target, int mode) {
         seekInFlight = true;
+        issuedSeek = target;
         ui.removeCallbacks(seekWatchdog);
         ui.postDelayed(seekWatchdog, SEEK_WATCHDOG_MS);
         player.seekTo(target, mode);
+    }
+
+    /** Decoder callback: accepted only if it landed near the seek actually in flight. */
+    private void onSeekCallback() {
+        if (player == null || !prepared || !seekInFlight) return;
+        // Key-frame seeks land up to one key-frame interval (about 3 s here) away from the
+        // target. A callback far from it belongs to an earlier seek that the watchdog already
+        // gave up on; taking it for the current one would let the next seek overlap.
+        if (Math.abs(player.getCurrentPosition() - issuedSeek) > SEEK_MATCH_MS) return;
+        onSeekComplete();
     }
 
     private void onSeekComplete() {
@@ -834,8 +856,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (player == null || !prepared) return;
         scrubActive = false;
         seekTo(targetMs, MediaPlayer.SEEK_CLOSEST_SYNC);
-        if (resumeAfterScrub) player.start();
+        boolean resume = resumeAfterScrub;
         resumeAfterScrub = false;
+        if (resume) play(); // through audio focus, never a bare start()
         startTicker();
     }
 
