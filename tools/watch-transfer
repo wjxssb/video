@@ -16,6 +16,8 @@ if [ -z "$ADB" ]; then
 fi
 
 TRANSCODE=0 RENAME=0 DRY=0 REINDEX=0 ONLINE=0 FREE_MB=0 CUR_STAGE="" CUR_RESERVED="" reason=""
+RUNID=${RUNID_OVERRIDE:-"$(date +%s)-$$-$RANDOM$RANDOM"}  # 本次运行的唯一编号（RUNID_OVERRIDE 仅供测试）
+PLACEHOLDER="watch-transfer reservation $RUNID"
 V_CODEC= V_PROFILE= V_W=0 V_H=0 V_FPS= V_PIX= A_CODEC= FMT=
 
 say()  { printf '%s\n' "$*"; }
@@ -200,17 +202,34 @@ cache_build() { # 命令(transcode|remux) 源文件 目标 → 打印实际可�
 
 on_int() {
   remote_cleanup
+  cleanup_run_leftovers
   printf '\n已中断。本次的临时文件已清理，手表和电脑上已有的文件保持不变。\n' >&2
   exit 130
 }
 
-# 只清理本次运行在手表上创建的东西：私有暂存目录，以及仍是 0 字节占位的目标名。
+# 只清理本次运行在手表上创建的东西：私有暂存目录，以及内容仍是本次占位标记的目标名。
 remote_cleanup() {
   if [ -n "$CUR_STAGE" ]; then adbw shell "rm -rf $(rq "$CUR_STAGE")" </dev/null >/dev/null 2>&1; fi
-  if [ -n "$CUR_RESERVED" ]; then
-    adbw shell "if [ -f $(rq "$CUR_RESERVED") ] && [ ! -s $(rq "$CUR_RESERVED") ]; then rm -f $(rq "$CUR_RESERVED"); fi" </dev/null >/dev/null 2>&1
-  fi
+  if [ -n "$CUR_RESERVED" ]; then reclaim_placeholder "$CUR_RESERVED" >/dev/null; fi
   CUR_STAGE="" CUR_RESERVED=""
+}
+
+# 目标名上若是本次运行留下的占位（内容正好是本次的占位标记），删除它并打印 RECLAIMED。
+# 判定只看本次运行独有的标记：别的文件、其他运行的占位一律不动。
+reclaim_placeholder() { # 远端路径
+  adbw shell "f=$(rq "$1"); if [ -f \"\$f\" ] && [ \$(stat -c %s \"\$f\") -lt 200 ] && [ \"\$(cat \"\$f\")\" = $(rq "$PLACEHOLDER") ]; then rm -f \"\$f\" && echo RECLAIMED; fi" </dev/null 2>/dev/null | tr -d '\r'
+}
+
+# 名字被占用？先收回本次运行在断线中留下的占位，再判断。
+name_taken() { # 远端路径 → 打印 yes / no
+  reclaim_placeholder "$1" >/dev/null
+  remote_exists "$1"
+}
+
+# 结束时删除本次运行可能因回复丢失而遗留的暂存目录（目录名含本次运行编号）。
+cleanup_run_leftovers() {
+  [ "$ONLINE" -eq 1 ] && [ "$DRY" -eq 0 ] || return 0
+  adbw shell "rm -rf $(rq "$DEST")/.watch-transfer.$RUNID.*" </dev/null >/dev/null 2>&1
 }
 
 push_verified() { # 本地源文件 远端最终路径：传到私有暂存目录，校验后再放到不会覆盖任何文件的目标名
@@ -220,7 +239,7 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   # 1) 私有暂存目录：mkdir 在名字已存在时失败（原子操作），所以这个目录只属于本次运行，
   #    传输、校验和清理都只在里面进行，碰不到手表上任何已有文件或另一个同时运行的传输。
   for n in 1 2 3 4 5 6 7 8; do
-    stage="${final%/*}/.watch-transfer.$$.$RANDOM$RANDOM"
+    stage="${final%/*}/.watch-transfer.$RUNID.$RANDOM$RANDOM"
     res=$(adbw shell "mkdir $(rq "$stage") 2>/dev/null && echo MADE || echo USED" </dev/null 2>/dev/null | tr -d '\r')
     [ "$res" = USED ] || break
   done
@@ -252,15 +271,17 @@ push_verified() { # 本地源文件 远端最终路径：传到私有暂存目�
   if [ "$rsha" != "$lsha" ]; then
     remote_cleanup; warn "  SHA-256 不一致，已丢弃本次的暂存文件"; return 1
   fi
-  # 2) 独占目标名：set -C（noclobber）用 O_EXCL 创建 0 字节占位，名字已存在就失败（原子操作）。
-  #    占位成功后，这个名字归本次运行所有，再把暂存文件改名替换的只是自己的空占位；
-  #    任何先存在的文件、别的程序或另一个传输建的同名文件都不会被替换。
-  res=$(adbw shell "if ( set -C; : > $(rq "$final") ) 2>/dev/null; then echo RESERVED; else echo EXISTS; fi" </dev/null 2>/dev/null | tr -d '\r')
+  # 2) 独占目标名：set -C（noclobber）用 O_EXCL 创建占位，名字已存在就失败（原子操作）。
+  #    占位里写本次运行独有的标记，回复在断线中丢失时，重试也能认出这是自己的占位。
+  #    再把暂存文件改名替换的只是自己的占位；任何先存在的文件、别的程序或另一个传输
+  #    建的同名文件都不会被替换。
+  CUR_RESERVED=$final
+  res=$(adbw shell "if ( set -C; printf '%s\n' $(rq "$PLACEHOLDER") > $(rq "$final") ) 2>/dev/null; then echo RESERVED; else echo EXISTS; fi" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != RESERVED ]; then
-    if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
+    if [ -z "$res" ] && ! device_ready; then CUR_STAGE=""; CUR_RESERVED=""; warn "  手表连接中断，本文件未完成"; return 3; fi
+    [ "$res" = EXISTS ] && CUR_RESERVED="" # 名字属于别人：清理时绝不碰它
     remote_cleanup; warn "  目标名已被占用，未放入（手表上已有的文件未改动）"; return 1
   fi
-  CUR_RESERVED=$final
   res=$(adbw shell "mv -f $(rq "$tmp") $(rq "$final") && rmdir $(rq "$stage") && echo OK" </dev/null 2>/dev/null | tr -d '\r')
   if [ "$res" != OK ]; then
     if [ -z "$res" ] && ! device_ready; then remote_cleanup; warn "  手表连接中断，本文件未完成"; return 3; fi
@@ -366,7 +387,7 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     ensure_connected || return 3
   fi
   if [ "$ONLINE" -eq 1 ]; then
-    exists=$(remote_exists "$DEST/$final")
+    exists=$(name_taken "$DEST/$final")
     if [ "$exists" = yes ] && [ "$DRY" -eq 0 ] && same_on_watch "$work" "$DEST/$final"; then
       # 内容完全相同（例如上次放入后在收录时断线）：不重传，只确认媒体库已收录
       say "  手表上已有内容相同的文件，确认媒体库收录"
@@ -376,7 +397,17 @@ process() { # 源文件 进度标记；返回 0 成功 / 1 失败 / 2 跳过 / 3
     if [ "$exists" = yes ]; then
       if [ "$RENAME" -eq 1 ]; then
         stem=${final%.*}; ext=${final##*.}
-        while :; do cand="$stem ($i).$ext"; [ "$(remote_exists "$DEST/$cand")" = yes ] || break; i=$((i+1)); done
+        while :; do
+          cand="$stem ($i).$ext"
+          [ "$(name_taken "$DEST/$cand")" = yes ] || break
+          if [ "$DRY" -eq 0 ] && same_on_watch "$work" "$DEST/$cand"; then
+            # 上次已另存为这个名字（重试时），只补做收录，不再另存一份
+            say "  手表上已有内容相同的 $cand，确认媒体库收录"
+            media_index "$DEST/$cand" || return $?
+            return 0
+          fi
+          i=$((i+1))
+        done
         final=$cand; say "  手表已有同名文件，另存为: $final"
       else
         warn "  手表已存在 $DEST/$final，跳过（不覆盖；加 --rename 可另存）"; return 2
@@ -469,6 +500,7 @@ main() {
     fi
     case $rc in 0) ok=$((ok+1)) ;; 2) skip=$((skip+1)) ;; *) fail=$((fail+1)) ;; esac
   done
+  cleanup_run_leftovers
   say ""
   if [ "$DRY" -eq 1 ]; then say "dry-run 完成：检查了 $total 个文件，未传输任何内容。"; exit 0; fi
   say "结束：成功 $ok，跳过 $skip，失败 $fail。手表目录: $DEST"

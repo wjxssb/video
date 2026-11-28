@@ -109,6 +109,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     };
 
+    /** End-of-video list; cancelled whenever playback restarts or another video is opened. */
+    private final Runnable drawerAfterEnd = () -> {
+        if (!isPlaying()) openDrawer();
+    };
+
     private final Runnable refreshList = () -> {
         if (adapter != null) adapter.notifyDataSetChanged();
     };
@@ -396,6 +401,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         started = false;
+        ui.removeCallbacks(drawerAfterEnd);
         watchMediaStore(false);
         saveCurrentPosition();
         releasePlayer();
@@ -516,6 +522,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void openVideo(int index, boolean autoplay) {
         if (index < 0 || index >= videos.size()) return;
+        ui.removeCallbacks(drawerAfterEnd);
         current = index;
         wantPlay = autoplay;
         VideoItem v = videos.get(index);
@@ -650,7 +657,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         abandonFocus();
         scheduleListRefresh();
         // one video at a time: stop here and offer the list for the next pick (not while locked)
-        if (!overlay.isLocked()) ui.postDelayed(this::openDrawer, 600);
+        ui.removeCallbacks(drawerAfterEnd);
+        if (!overlay.isLocked()) ui.postDelayed(drawerAfterEnd, 600);
     }
 
     private void play() {
@@ -668,6 +676,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         if (audio.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+        ui.removeCallbacks(drawerAfterEnd);
         if (!noisyRegistered) {
             registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
             noisyRegistered = true;
