@@ -64,6 +64,8 @@ final class EdgeSwipeLayout extends FrameLayout {
     public boolean onInterceptTouchEvent(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                // A new touch: whatever an interrupted one left behind (it may never have ended here) is gone.
+                aborted = false;
                 candidate = e.getX() <= edge;
                 dragging = false;
                 // Screen coordinates: the view that follows the finger may be this one.

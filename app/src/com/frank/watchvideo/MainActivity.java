@@ -177,6 +177,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void swipedBack(View target) {
+                // Checked again at the moment it happens: the player may have been locked meanwhile.
+                if (overlay.isLocked()) {
+                    target.animate().translationX(0f).setDuration(180).start();
+                    overlay.showLockHint();
+                    return;
+                }
                 if (target == drawer) {
                     closeDrawer(); // the list was the last thing opened: it closes, the video stays
                 } else {
@@ -907,6 +913,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     @Override
     public void onLockChanged(boolean locked) {
+        // Locked, nothing goes back: a back swipe under way (or still animating out) is dropped and undone.
+        if (locked) ((EdgeSwipeLayout) root).cancelSwipe(true);
         if (locked) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_OVERLAY, backWhileLocked);
