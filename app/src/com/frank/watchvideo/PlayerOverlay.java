@@ -52,6 +52,18 @@ final class PlayerOverlay extends View {
         void onControlsShown(boolean shown);
 
         void onLockChanged(boolean locked);
+
+        /** The picture is magnified (one finger then pans it instead of drawing the seek circle). */
+        boolean isMagnified();
+
+        /** Pinch: magnify by [factor] around a point on the screen. */
+        void onMagnifyBy(float factor, float focusX, float focusY);
+
+        /** Move the magnified picture by a drag of [dx], [dy] pixels. */
+        void onPanBy(float dx, float dy);
+
+        /** Long-press: magnify around the point (or, already magnified, back to the whole picture). */
+        void onMagnifyToggle(float x, float y);
     }
 
     static final int ACCENT = 0xFF9B7BE8;
@@ -107,6 +119,10 @@ final class PlayerOverlay extends View {
     private int lastTick;
     private boolean atLimit;
     private boolean palmTouch;
+    /** Two fingers pinching, or one finger moving a magnified picture: no taps, no seek circle in this touch. */
+    private boolean pinching, panning, panTouch;
+    private float lastX, lastY, lastFocusX, lastFocusY;
+    private final android.view.ScaleGestureDetector scaler;
 
     private boolean locked;
     private float lockIcons;
@@ -179,6 +195,26 @@ final class PlayerOverlay extends View {
         hintPaint.setTextSize(11f * sp);
         hintPaint.setTextAlign(Paint.Align.CENTER);
 
+        scaler = new android.view.ScaleGestureDetector(context, new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScaleBegin(android.view.ScaleGestureDetector d) {
+                lastFocusX = d.getFocusX();
+                lastFocusY = d.getFocusY();
+                return true;
+            }
+
+            @Override
+            public boolean onScale(android.view.ScaleGestureDetector d) {
+                // Two fingers: magnify around them, and follow them as they move together.
+                listener.onMagnifyBy(d.getScaleFactor(), d.getFocusX(), d.getFocusY());
+                listener.onPanBy(d.getFocusX() - lastFocusX, d.getFocusY() - lastFocusY);
+                lastFocusX = d.getFocusX();
+                lastFocusY = d.getFocusY();
+                return true;
+            }
+        });
+        scaler.setQuickScaleEnabled(false); // double-tap keeps its own meaning (seek / fit)
+
         gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDown(MotionEvent e) {
@@ -209,10 +245,20 @@ final class PlayerOverlay extends View {
                     seekWithFeedback(-10_000, -1);
                 } else if (e.getX() > cx + third) {
                     seekWithFeedback(10_000, 1);
+                } else if (listener.isMagnified()) {
+                    listener.onMagnifyToggle(e.getX(), e.getY()); // magnified: the middle double-tap shows it whole again
                 } else {
                     listener.onToggleZoom();
                 }
                 return true;
+            }
+
+            @Override
+            public void onLongPress(MotionEvent e) {
+                // Look closer at a spot (one finger, no pinch needed); again, and the whole picture is back.
+                if (pinching || panning || dialing) return;
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                listener.onMagnifyToggle(e.getX(), e.getY());
             }
         });
     }
@@ -418,15 +464,54 @@ final class PlayerOverlay extends View {
             }
             return true;
         }
-        // palm, sleeve or wrist contact: a large or multi-finger touch is not input
-        if (action == MotionEvent.ACTION_DOWN) palmTouch = e.getSize() > 0.45f;
-        if (action == MotionEvent.ACTION_POINTER_DOWN && !dialing) palmTouch = true;
+        // palm, sleeve or wrist contact: a large touch is not input. A second small finger is a pinch (zoom).
+        if (action == MotionEvent.ACTION_DOWN) { palmTouch = e.getSize() > 0.45f; pinching = false; panning = false; }
+        if (action == MotionEvent.ACTION_POINTER_DOWN && !dialing && !palmTouch) {
+            if (e.getSize(e.getActionIndex()) > 0.45f) {
+                palmTouch = true;
+            } else if (!pinching) {
+                pinching = true;
+                cancelGestures(e.getX(), e.getY());
+            }
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN && dialing) palmTouch = true;
+        if (pinching && !palmTouch) {
+            scaler.onTouchEvent(e);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pinching = false;
+            return true;
+        }
         if (palmTouch) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) palmTouch = false;
             cancelGestures(e.getX(), e.getY());
             return true;
         }
 
+        // Magnified: one finger moves the picture (the seek circle waits until it is whole again).
+        if (action == MotionEvent.ACTION_DOWN) {
+            panTouch = listener.isMagnified();
+            lastX = panDownX = e.getX();
+            lastY = panDownY = e.getY();
+        }
+        if (panTouch) {
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (!panning && Math.hypot(e.getX() - panDownX, e.getY() - panDownY) > touchSlop) {
+                    panning = true;
+                    cancelGestures(e.getX(), e.getY());
+                }
+                if (panning) {
+                    listener.onPanBy(e.getX() - lastX, e.getY() - lastY);
+                    lastX = e.getX();
+                    lastY = e.getY();
+                    return true;
+                }
+            }
+            if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && panning) {
+                panning = false;
+                return true;
+            }
+            if (panning) return true;
+            return gestures.onTouchEvent(e);
+        }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 tracking = duration > 0;
@@ -458,6 +543,8 @@ final class PlayerOverlay extends View {
         if (dialing) return true;
         return gestures.onTouchEvent(e);
     }
+
+    private float panDownX, panDownY;
 
     private void cancelGestures(float x, float y) {
         MotionEvent cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, x, y, 0);

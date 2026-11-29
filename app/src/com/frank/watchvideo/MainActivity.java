@@ -431,6 +431,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lp.height = Math.round(videoH * scale);
         lp.gravity = Gravity.CENTER;
         surface.setLayoutParams(lp);
+        surface.post(this::applyMagnify); // the new size is known after layout: keep the magnified view in bounds
     }
 
     // ---------------------------------------------------------------- lifecycle
@@ -576,6 +577,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void openVideo(int index, boolean autoplay) {
+        resetMagnify(); // a new video starts whole
         if (index < 0 || index >= videos.size()) return;
         ui.removeCallbacks(drawerAfterEnd);
         current = index;
@@ -875,8 +877,92 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public void onToggleZoom() {
         int mode = store.zoom() == Store.ZOOM_FIT ? Store.ZOOM_FILL : Store.ZOOM_FIT;
         store.setZoom(mode);
+        resetMagnify();
         layoutSurface();
         overlay.showBubble(mode == Store.ZOOM_FILL ? "铺满屏幕" : "完整画面", 0);
+    }
+
+    // ---------------------------------------------------------------- magnifying (a closer look at part of the picture)
+
+    /** How much the picture is magnified beyond its fit/fill size, and where it was moved (from centred), in pixels. */
+    private float magnify = 1f, panX, panY;
+    private static final float MAX_MAGNIFY = 6f;
+
+    @Override
+    public boolean isMagnified() {
+        return magnify > 1.01f;
+    }
+
+    @Override
+    public void onMagnifyBy(float factor, float focusX, float focusY) {
+        magnifyAround(magnify * factor, focusX, focusY);
+    }
+
+    @Override
+    public void onMagnifyToggle(float x, float y) {
+        if (isMagnified()) {
+            resetMagnify();
+            overlay.showBubble("完整画面", 0);
+        } else {
+            magnifyAround(2.5f, x, y);
+        }
+    }
+
+    @Override
+    public void onPanBy(float dx, float dy) {
+        if (!isMagnified()) return;
+        panX += dx;
+        panY += dy;
+        applyMagnify();
+    }
+
+    /** Magnify to [to] keeping the picture's point under ([fx], [fy]) where it is. */
+    private void magnifyAround(float to, float fx, float fy) {
+        float old = magnify;
+        float next = Math.max(1f, Math.min(MAX_MAGNIFY, to));
+        // the point's offset from the screen centre, and from the picture's centre before magnifying
+        float dx = fx - root.getWidth() / 2f, dy = fy - root.getHeight() / 2f;
+        float qx = (dx - panX) / old, qy = (dy - panY) / old;
+        magnify = next;
+        panX = dx - qx * next;
+        panY = dy - qy * next;
+        if (next <= 1.01f) {
+            magnify = 1f;
+            panX = panY = 0f;
+        }
+        applyMagnify();
+        int tenths = Math.round(magnify * 10);
+        overlay.showBubble(magnify <= 1.01f ? "完整画面" : (tenths / 10) + "." + (tenths % 10) + "×", 0);
+    }
+
+    private void resetMagnify() {
+        magnify = 1f;
+        panX = panY = 0f;
+        applyMagnify();
+    }
+
+    /**
+     * The picture scaled and moved by the GPU (no relayout, no new decoder buffers). It may move a little past its
+     * edges, so its corners can be brought into the round screen; a side that fits stays centred.
+     */
+    private void applyMagnify() {
+        if (surface == null || root == null) return;
+        float w = root.getWidth(), h = root.getHeight();
+        float sw = surface.getWidth() * magnify, sh = surface.getHeight() * magnify;
+        float margin = Math.min(w, h) * 0.146f;
+        panX = clampAxis(panX, sw, w, margin);
+        panY = clampAxis(panY, sh, h, margin);
+        surface.setScaleX(magnify);
+        surface.setScaleY(magnify);
+        surface.setTranslationX(panX);
+        surface.setTranslationY(panY);
+    }
+
+    private static float clampAxis(float v, float size, float screen, float margin) {
+        float excess = size - screen;
+        if (excess <= 0f) return 0f;
+        float lim = excess / 2f + margin;
+        return Math.max(-lim, Math.min(lim, v));
     }
 
     /*
