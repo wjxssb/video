@@ -42,9 +42,14 @@ final class EdgeSwipeLayout extends FrameLayout {
 
     private boolean candidate;
     private boolean dragging;
+    /** A second finger came while dragging: the swipe sprang back and the rest of this touch is ignored. */
+    private boolean aborted;
     private float downX, downY;
     private View target;
     private VelocityTracker velocity;
+    /** Bumped when a swipe is cancelled from outside (the activity stopping): stale end actions do nothing. */
+    private int generation;
+    private View animating;
 
     EdgeSwipeLayout(Context context, Host host) {
         super(context);
@@ -71,15 +76,18 @@ final class EdgeSwipeLayout extends FrameLayout {
                 track(e);
                 float dx = e.getRawX() - downX, dy = e.getRawY() - downY;
                 if (dx > slop && dx > Math.abs(dy) * 1.2f) {
-                    // From here the gesture is "back": the player and the list get a cancel.
+                    // From here the gesture is "back": the player and the list get a cancel. The distance already
+                    // travelled counts (the view jumps to the finger, it is not lost).
                     dragging = true;
-                    downX = e.getRawX();
                     if (host.backBlocked()) {
                         host.showBackBlocked();
                         target = null;
                     } else {
                         target = host.swipeTarget();
-                        if (target != null) target.animate().cancel();
+                        if (target != null) {
+                            target.animate().cancel();
+                            follow(e);
+                        }
                     }
                     getParent().requestDisallowInterceptTouchEvent(true);
                     return true;
@@ -100,13 +108,25 @@ final class EdgeSwipeLayout extends FrameLayout {
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (aborted) {
+            // Swallow the rest of a touch whose swipe was abandoned (two fingers).
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) aborted = false;
+            return true;
+        }
         if (!dragging) return false;
         track(e);
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_MOVE:
-                if (target != null) target.setTranslationX(Math.max(0f, e.getRawX() - downX + slop));
+                follow(e);
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                // Two fingers are never "back": spring back now, and nothing this touch does can commit it.
+                finish(false);
+                aborted = true;
                 return true;
             case MotionEvent.ACTION_UP:
+                follow(e); // where the finger was lifted counts too
                 finish(true);
                 return true;
             case MotionEvent.ACTION_CANCEL:
@@ -115,6 +135,27 @@ final class EdgeSwipeLayout extends FrameLayout {
             default:
                 return true;
         }
+    }
+
+    /** The target follows the finger: its displacement since it went down at the edge. */
+    private void follow(MotionEvent e) {
+        if (target != null) target.setTranslationX(Math.max(0f, e.getRawX() - downX));
+    }
+
+    /**
+     * The activity is stopping: a swipe in progress (or its closing animation) is dropped, the view goes back to
+     * its place, and nothing scheduled by it runs later.
+     */
+    void cancelSwipe() {
+        generation++;
+        View t = animating != null ? animating : target;
+        if (t != null) {
+            t.animate().cancel();
+            t.setTranslationX(0f);
+        }
+        animating = null;
+        aborted = false;
+        reset();
     }
 
     private void finish(boolean lifted) {
@@ -129,11 +170,18 @@ final class EdgeSwipeLayout extends FrameLayout {
         float width = getWidth();
         float moved = t.getTranslationX();
         boolean go = lifted && (moved > width / 3f || (speed > flingSpeed && moved > slop));
+        int mine = generation;
+        animating = t;
         if (go) {
             t.animate().translationX(width).setDuration(160).setInterpolator(new DecelerateInterpolator())
-                    .withEndAction(() -> host.swipedBack(t)).start();
+                    .withEndAction(() -> {
+                        if (mine != generation) return; // cancelled meanwhile (the activity stopped)
+                        animating = null;
+                        host.swipedBack(t);
+                    }).start();
         } else {
-            t.animate().translationX(0f).setDuration(180).setInterpolator(new DecelerateInterpolator()).start();
+            t.animate().translationX(0f).setDuration(180).setInterpolator(new DecelerateInterpolator())
+                    .withEndAction(() -> { if (mine == generation) animating = null; }).start();
         }
     }
 

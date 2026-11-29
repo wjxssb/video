@@ -438,6 +438,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         releasePlayer();
         closeDrawerImmediately();
         super.onStop();
+        ((EdgeSwipeLayout) root).cancelSwipe(); // a swipe still animating must not act once the player is back
     }
 
     @Override
