@@ -264,9 +264,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 applyCurve();
             }
         });
+        // Two fingers are never "back": a touch that had a second finger at any point cannot fling the list shut.
+        final boolean[] multiTouch = {false};
         final GestureDetector closer = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (multiTouch[0]) return false;
                 if (e1 != null && vx > 500 && Math.abs(vx) > Math.abs(vy) * 1.5f
                         && e2.getX() - e1.getX() > 36 * dp[0]) {
                     closeDrawer();
@@ -276,6 +279,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         });
         list.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) multiTouch[0] = false;
+            if (e.getPointerCount() > 1) multiTouch[0] = true;
             closer.onTouchEvent(e);
             return false;
         });
