@@ -931,7 +931,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         magnify = next;
         panX = dx - qx * next;
         panY = dy - qy * next;
-        if (next <= 1.01f) {
+        // Snapped to whole only at (not near) 1: a slow pinch adds up from tiny steps instead of being swallowed.
+        if (next <= 1f) {
             magnify = 1f;
             panX = panY = 0f;
         }

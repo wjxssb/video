@@ -113,6 +113,7 @@ final class PlayerOverlay extends View {
     private boolean tapHandled;
 
     private boolean tracking, dialing;
+    private int dialPointer = -1;
     private float downX, downY;
     private double lastAngle, sweep;
     private long dialStartMs, dialTargetMs;
@@ -481,7 +482,7 @@ final class PlayerOverlay extends View {
         }
         if (action == MotionEvent.ACTION_POINTER_DOWN && !dialing && !palmTouch) {
             if (e.getSize(e.getActionIndex()) > 0.45f) {
-                palmTouch = true;
+                rejectAsPalm(e); // a pinch in progress is reset too
             } else if (!pinching) {
                 pinching = true;
                 cancelGestures(e.getX(), e.getY());
@@ -537,6 +538,7 @@ final class PlayerOverlay extends View {
             case MotionEvent.ACTION_DOWN:
                 tracking = duration > 0;
                 dialing = false;
+                dialPointer = e.getPointerId(0);
                 downX = e.getX();
                 downY = e.getY();
                 lastAngle = angleOf(downX, downY);
@@ -544,10 +546,24 @@ final class PlayerOverlay extends View {
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (tracking) {
+                    // Only the finger that started the circle draws it; another contact is ignored.
+                    int p = e.findPointerIndex(dialPointer);
+                    if (p < 0) break;
                     for (int i = 0; i < e.getHistorySize(); i++) {
-                        trackDial(e.getHistoricalX(i), e.getHistoricalY(i));
+                        trackDial(e.getHistoricalX(p, i), e.getHistoricalY(p, i));
                     }
-                    trackDial(e.getX(), e.getY());
+                    trackDial(e.getX(p), e.getY(p));
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                // The circle's own finger lifted (another still down): the circle ends here, the rest of the touch
+                // does nothing.
+                if (e.getPointerId(e.getActionIndex()) == dialPointer) {
+                    tracking = false;
+                    if (dialing) finishDial();
+                    longPressEnded = true;
+                    cancelGestures(e.getX(), e.getY());
+                    return true;
                 }
                 break;
             case MotionEvent.ACTION_UP:
