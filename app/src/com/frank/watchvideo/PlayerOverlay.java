@@ -509,8 +509,10 @@ final class PlayerOverlay extends View {
                 cancelGestures(e.getX(), e.getY());
             }
         }
-        // A contact that grows into a palm mid-gesture is rejected too: whatever it was doing ends cleanly.
-        if (!palmTouch && action == MotionEvent.ACTION_MOVE) {
+        // A contact that grows into a palm mid-gesture (or is large when it lifts) is rejected too: whatever it was
+        // doing ends cleanly and nothing is pressed.
+        if (!palmTouch && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_POINTER_UP)) {
             for (int i = 0; i < e.getPointerCount(); i++) {
                 if (e.getSize(i) > 0.45f) {
                     rejectAsPalm(e);
