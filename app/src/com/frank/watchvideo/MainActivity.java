@@ -181,8 +181,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     closeDrawer(); // the list was the last thing opened: it closes, the video stays
                 } else {
                     // Same as the side button with nothing open: the player is left (paused, position saved).
-                    moveTaskToBack(true);
-                    root.postDelayed(() -> root.setTranslationX(0f), 300);
+                    moveTaskToBack(true); // onStart puts the player back in place when it returns
                 }
             }
         });
@@ -298,6 +297,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void openDrawer() {
         // checked when it runs, not only when scheduled: the lock may be set in between
         if (drawerOpen || videos.isEmpty() || !started || overlay.isLocked()) return;
+        // A back swipe under way was about the player: it no longer applies once the list is up.
+        ((EdgeSwipeLayout) root).cancelSwipe(true);
         drawerOpen = true;
         setBackClosesDrawer(true);
         overlay.setControlsShown(false);
@@ -314,6 +315,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void closeDrawer() {
         if (!drawerOpen) return;
+        // A swipe moving the list stops here; the list closes from where it is.
+        ((EdgeSwipeLayout) root).cancelSwipe(false);
         drawerOpen = false;
         setBackClosesDrawer(false);
         drawer.animate().translationX(root.getWidth()).setDuration(200)
@@ -438,7 +441,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         releasePlayer();
         closeDrawerImmediately();
         super.onStop();
-        ((EdgeSwipeLayout) root).cancelSwipe(); // a swipe still animating must not act once the player is back
+        ((EdgeSwipeLayout) root).cancelSwipe(true); // a swipe still animating must not act once the player is back
     }
 
     @Override

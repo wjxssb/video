@@ -143,18 +143,20 @@ final class EdgeSwipeLayout extends FrameLayout {
     }
 
     /**
-     * The activity is stopping: a swipe in progress (or its closing animation) is dropped, the view goes back to
-     * its place, and nothing scheduled by it runs later.
+     * The state the swipe was about changed (the activity stopping, the list opening or being closed by the side
+     * button): a swipe in progress or its closing animation is dropped, and nothing scheduled by it runs later.
+     * With [restore] the view it moved goes back to its place; otherwise its new owner animates it from where it
+     * is. The rest of a touch that was swiping is ignored.
      */
-    void cancelSwipe() {
+    void cancelSwipe(boolean restore) {
         generation++;
         View t = animating != null ? animating : target;
         if (t != null) {
             t.animate().cancel();
-            t.setTranslationX(0f);
+            if (restore) t.setTranslationX(0f);
         }
         animating = null;
-        aborted = false;
+        aborted = dragging;
         reset();
     }
 
