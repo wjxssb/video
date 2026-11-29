@@ -111,6 +111,8 @@ final class PlayerOverlay extends View {
     private String clockText = "";
     private long position, duration;
     private boolean tapHandled;
+    /** The current tap went down in the middle column while magnified (see middleWhileMagnified). */
+    private boolean downMiddle;
 
     private boolean tracking, dialing;
     private int dialPointer = -1;
@@ -221,6 +223,8 @@ final class PlayerOverlay extends View {
         gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onDown(MotionEvent e) {
+                // Where the tap went down decides how it is taken, the same way as double-taps are (their down).
+                downMiddle = middleWhileMagnified(e);
                 return true;
             }
 
@@ -228,7 +232,7 @@ final class PlayerOverlay extends View {
             public boolean onSingleTapUp(MotionEvent e) {
                 // Magnified, a tap in the middle column may be the first half of "show it whole" (double-tap): its
                 // control (play, list, lock) waits until the tap is confirmed as single.
-                if (middleWhileMagnified(e)) {
+                if (downMiddle) {
                     tapHandled = false;
                     return false;
                 }
