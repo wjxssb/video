@@ -242,8 +242,15 @@ final class PlayerOverlay extends View {
 
             @Override
             public boolean onDoubleTap(MotionEvent e) {
-                if (controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
                 float third = radius / 3f;
+                // Magnified, a double-tap in the middle always shows the whole picture again. If its first tap pressed
+                // a control, the second presses it again (a double-tap on a control has always been two presses).
+                if (listener.isMagnified() && Math.abs(e.getX() - cx) <= third) {
+                    if (controlsShown) pressButtonAt(e.getX(), e.getY());
+                    listener.onMagnifyToggle(e.getX(), e.getY());
+                    return true;
+                }
+                if (controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
                 if (e.getX() < cx - third) {
                     seekWithFeedback(-10_000, -1);
                 } else if (e.getX() > cx + third) {
