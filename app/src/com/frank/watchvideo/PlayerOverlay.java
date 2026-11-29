@@ -121,6 +121,8 @@ final class PlayerOverlay extends View {
     private boolean palmTouch;
     /** Two fingers pinching, or one finger moving a magnified picture: no taps, no seek circle in this touch. */
     private boolean pinching, panning, panTouch;
+    /** A long-press zoomed back out: the rest of that touch is ignored. */
+    private boolean longPressEnded;
     private float lastX, lastY, lastFocusX, lastFocusY;
     private final android.view.ScaleGestureDetector scaler;
 
@@ -259,6 +261,13 @@ final class PlayerOverlay extends View {
                 if (pinching || panning || dialing) return;
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
                 listener.onMagnifyToggle(e.getX(), e.getY());
+                // The rest of this touch: magnified, the finger now moves the picture (from here, no jump);
+                // whole again, it does nothing more (no seek circle from a press that was a zoom).
+                tracking = false;
+                panTouch = listener.isMagnified();
+                lastX = panDownX = e.getX();
+                lastY = panDownY = e.getY();
+                if (!panTouch) longPressEnded = true;
             }
         });
     }
@@ -465,7 +474,11 @@ final class PlayerOverlay extends View {
             return true;
         }
         // palm, sleeve or wrist contact: a large touch is not input. A second small finger is a pinch (zoom).
-        if (action == MotionEvent.ACTION_DOWN) { palmTouch = e.getSize() > 0.45f; pinching = false; panning = false; }
+        if (action == MotionEvent.ACTION_DOWN) { palmTouch = e.getSize() > 0.45f; pinching = false; panning = false; longPressEnded = false; }
+        if (longPressEnded) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) longPressEnded = false;
+            return true;
+        }
         if (action == MotionEvent.ACTION_POINTER_DOWN && !dialing && !palmTouch) {
             if (e.getSize(e.getActionIndex()) > 0.45f) {
                 palmTouch = true;
@@ -474,7 +487,15 @@ final class PlayerOverlay extends View {
                 cancelGestures(e.getX(), e.getY());
             }
         }
-        if (action == MotionEvent.ACTION_POINTER_DOWN && dialing) palmTouch = true;
+        // A contact that grows into a palm mid-gesture is rejected too: whatever it was doing ends cleanly.
+        if (!palmTouch && action == MotionEvent.ACTION_MOVE) {
+            for (int i = 0; i < e.getPointerCount(); i++) {
+                if (e.getSize(i) > 0.45f) {
+                    rejectAsPalm(e);
+                    break;
+                }
+            }
+        }
         if (pinching && !palmTouch) {
             scaler.onTouchEvent(e);
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pinching = false;
@@ -545,6 +566,23 @@ final class PlayerOverlay extends View {
     }
 
     private float panDownX, panDownY;
+
+    /** The touch became a palm: a pinch is reset, a seek circle is finished where it stands, nothing else acts. */
+    private void rejectAsPalm(MotionEvent e) {
+        palmTouch = true;
+        if (pinching) {
+            MotionEvent cancel = MotionEvent.obtain(e);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            scaler.onTouchEvent(cancel);
+            cancel.recycle();
+            pinching = false;
+        }
+        panning = false;
+        panTouch = false;
+        tracking = false;
+        if (dialing) finishDial();
+        cancelGestures(e.getX(), e.getY());
+    }
 
     private void cancelGestures(float x, float y) {
         MotionEvent cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, x, y, 0);

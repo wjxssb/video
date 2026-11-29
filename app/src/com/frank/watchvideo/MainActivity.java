@@ -577,8 +577,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void openVideo(int index, boolean autoplay) {
-        resetMagnify(); // a new video starts whole
+        // Another video starts whole; reopening the same one (back from the background, a new surface) keeps the
+        // magnified view, which may be locked in place.
         if (index < 0 || index >= videos.size()) return;
+        if (videos.get(index).id != magnifiedVideo) resetMagnify();
+        magnifiedVideo = videos.get(index).id;
         ui.removeCallbacks(drawerAfterEnd);
         current = index;
         wantPlay = autoplay;
@@ -886,6 +889,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     /** How much the picture is magnified beyond its fit/fill size, and where it was moved (from centred), in pixels. */
     private float magnify = 1f, panX, panY;
+    /** The video the magnified view belongs to (another one starts whole). */
+    private long magnifiedVideo = -1;
     private static final float MAX_MAGNIFY = 6f;
 
     @Override
@@ -950,8 +955,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         float w = root.getWidth(), h = root.getHeight();
         float sw = surface.getWidth() * magnify, sh = surface.getHeight() * magnify;
         float margin = Math.min(w, h) * 0.146f;
-        panX = clampAxis(panX, sw, w, margin);
-        panY = clampAxis(panY, sh, h, margin);
+        // Whole: centred. Magnified: either axis may go [margin] past the screen, so every corner can be brought
+        // inside the round display.
+        panX = magnify <= 1.01f ? 0f : clampAxis(panX, sw, w, margin);
+        panY = magnify <= 1.01f ? 0f : clampAxis(panY, sh, h, margin);
         surface.setScaleX(magnify);
         surface.setScaleY(magnify);
         surface.setTranslationX(panX);
@@ -959,9 +966,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private static float clampAxis(float v, float size, float screen, float margin) {
-        float excess = size - screen;
-        if (excess <= 0f) return 0f;
-        float lim = excess / 2f + margin;
+        float lim = Math.max(0f, size - screen) / 2f + margin;
         return Math.max(-lim, Math.min(lim, v));
     }
 
