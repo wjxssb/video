@@ -226,6 +226,12 @@ final class PlayerOverlay extends View {
 
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
+                // Magnified, a tap in the middle column may be the first half of "show it whole" (double-tap): its
+                // control (play, list, lock) waits until the tap is confirmed as single.
+                if (middleWhileMagnified(e)) {
+                    tapHandled = false;
+                    return false;
+                }
                 tapHandled = controlsShown && pressButtonAt(e.getX(), e.getY());
                 return tapHandled;
             }
@@ -236,6 +242,7 @@ final class PlayerOverlay extends View {
                     tapHandled = false;
                     return true;
                 }
+                if (middleWhileMagnified(e) && controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
                 setControlsShown(!controlsShown);
                 return true;
             }
@@ -245,9 +252,8 @@ final class PlayerOverlay extends View {
                 float third = radius / 3f;
                 // Magnified, a double-tap in the middle always shows the whole picture again. If its first tap pressed
                 // a control, the second presses it again (a double-tap on a control has always been two presses).
-                if (listener.isMagnified() && Math.abs(e.getX() - cx) <= third) {
-                    if (controlsShown) pressButtonAt(e.getX(), e.getY());
-                    listener.onMagnifyToggle(e.getX(), e.getY());
+                if (middleWhileMagnified(e)) {
+                    listener.onMagnifyToggle(e.getX(), e.getY()); // nothing else: its taps pressed no control
                     return true;
                 }
                 if (controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
@@ -589,6 +595,11 @@ final class PlayerOverlay extends View {
     }
 
     private float panDownX, panDownY;
+
+    /** A tap in the middle column while the picture is magnified (where a double-tap shows it whole). */
+    private boolean middleWhileMagnified(MotionEvent e) {
+        return listener.isMagnified() && Math.abs(e.getX() - cx) <= radius / 3f;
+    }
 
     /** The touch became a palm: a pinch is reset, a seek circle is finished where it stands, nothing else acts. */
     private void rejectAsPalm(MotionEvent e) {
