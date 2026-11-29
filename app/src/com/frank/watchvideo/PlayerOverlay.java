@@ -497,6 +497,10 @@ final class PlayerOverlay extends View {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) longPressEnded = false;
             return true;
         }
+        // During a seek circle a small second finger is ignored, but a palm (a large contact) still ends it.
+        if (action == MotionEvent.ACTION_POINTER_DOWN && dialing && !palmTouch && e.getSize(e.getActionIndex()) > 0.45f) {
+            rejectAsPalm(e);
+        }
         if (action == MotionEvent.ACTION_POINTER_DOWN && !dialing && !palmTouch) {
             if (e.getSize(e.getActionIndex()) > 0.45f) {
                 rejectAsPalm(e); // a pinch in progress is reset too

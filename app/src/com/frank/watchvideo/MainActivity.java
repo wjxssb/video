@@ -198,6 +198,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
+        // The magnified view is kept in bounds against the surface's laid-out size, whenever that size changes
+        // (another resolution, fit/fill), not against the size it had before the layout.
+        surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) applyMagnify();
+        });
         content = new FrameLayout(this);
         content.setBackgroundColor(0xFF000000);
         root.addView(content, new FrameLayout.LayoutParams(
@@ -431,7 +436,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lp.height = Math.round(videoH * scale);
         lp.gravity = Gravity.CENTER;
         surface.setLayoutParams(lp);
-        surface.post(this::applyMagnify); // the new size is known after layout: keep the magnified view in bounds
     }
 
     // ---------------------------------------------------------------- lifecycle
