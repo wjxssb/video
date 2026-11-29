@@ -158,7 +158,34 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     // ---------------------------------------------------------------- UI
 
     private void buildUi() {
-        root = new FrameLayout(this);
+        // A swipe from the left edge goes back, as everywhere on the watch (see EdgeSwipeLayout).
+        root = new EdgeSwipeLayout(this, new EdgeSwipeLayout.Host() {
+            @Override
+            public boolean backBlocked() {
+                return overlay.isLocked();
+            }
+
+            @Override
+            public void showBackBlocked() {
+                overlay.showLockHint();
+            }
+
+            @Override
+            public View swipeTarget() {
+                return drawerOpen ? drawer : root;
+            }
+
+            @Override
+            public void swipedBack(View target) {
+                if (target == drawer) {
+                    closeDrawer(); // the list was the last thing opened: it closes, the video stays
+                } else {
+                    // Same as the side button with nothing open: the player is left (paused, position saved).
+                    moveTaskToBack(true);
+                    root.postDelayed(() -> root.setTranslationX(0f), 300);
+                }
+            }
+        });
         root.setBackgroundColor(0xFF000000);
 
         surface = new SurfaceView(this);
@@ -391,6 +418,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onStart() {
         super.onStart();
         started = true;
+        root.setTranslationX(0f); // back from an edge swipe: the player is in place again
         if (hasMediaPermission()) {
             watchMediaStore(true);
             loadAndResume();
