@@ -470,7 +470,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void closeDrawerImmediately() {
-        ((EdgeSwipeLayout) root).cancelSwipe(false); // a swipe moving the list ends here, its callbacks too
+        // Any swipe ends here, its callbacks too, and what it moved is back in place (the list is then hidden below).
+        ((EdgeSwipeLayout) root).cancelSwipe(true);
         drawerOpen = false;
         setBackClosesDrawer(false);
         drawer.animate().cancel();
