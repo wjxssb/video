@@ -70,6 +70,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private AudioFocusRequest focusRequest;
 
     private FrameLayout root;
+    /** The player itself (picture, controls, status page): what a back swipe slides. The root under it stays put,
+     *  so the edge where a swipe starts is always the screen's edge. */
+    private FrameLayout content;
     private SurfaceView surface;
     private PlayerOverlay overlay;
     private FrameLayout drawer;
@@ -172,7 +175,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public View swipeTarget() {
-                return drawerOpen ? drawer : root;
+                return drawerOpen ? drawer : content;
             }
 
             @Override
@@ -195,15 +198,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
-        root.addView(surface, new FrameLayout.LayoutParams(1, 1, Gravity.CENTER));
+        content = new FrameLayout(this);
+        content.setBackgroundColor(0xFF000000);
+        root.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(surface, new FrameLayout.LayoutParams(1, 1, Gravity.CENTER));
 
         overlay = new PlayerOverlay(this, this);
-        root.addView(overlay, new FrameLayout.LayoutParams(
+        content.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         status = new StatusView(this);
         status.setVisibility(View.GONE);
-        root.addView(status, new FrameLayout.LayoutParams(
+        content.addView(status, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildDrawer();
@@ -432,7 +439,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onStart() {
         super.onStart();
         started = true;
-        root.setTranslationX(0f); // back from an edge swipe: the player is in place again
+        content.setTranslationX(0f); // back from an edge swipe: the player is in place again
         if (hasMediaPermission()) {
             watchMediaStore(true);
             loadAndResume();
