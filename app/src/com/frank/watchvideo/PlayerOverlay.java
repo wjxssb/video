@@ -24,7 +24,7 @@ import java.util.Locale;
 
 /**
  * Round-screen playback layer drawn on one canvas.
- * Tap: show / hide controls (play-pause, -10 s / +10 s, list, a small lock at the top).
+ * Tap: show / hide controls (play-pause, list, a small lock at the top).
  * Draw a circle anywhere: clockwise forwards, counter-clockwise backwards; one full turn is a
  * fixed time per video (equal angle = equal time, see {@link #msPerTurn}).
  * Lock (like Bilibili): touches and the bezel are ignored; a tap only reveals the lock at the
@@ -90,7 +90,6 @@ final class PlayerOverlay extends View {
     private final TextPaint titlePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint timePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint clockPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-    private final TextPaint smallPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint bubblePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint bigPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint deltaPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
@@ -98,8 +97,9 @@ final class PlayerOverlay extends View {
     private final Path path = new Path();
     private final RectF rect = new RectF();
     private final RectF listPill = new RectF();
+    private final RectF listTouch = new RectF();
 
-    private float cx, cy, radius, ringR, centerR, sideR, sideOffset, lockOffset, lockR;
+    private float cx, cy, radius, ringR, centerR, lockOffset, lockR;
 
     private float shown;
     private boolean controlsShown;
@@ -135,7 +135,6 @@ final class PlayerOverlay extends View {
     private final Runnable hideLockIcons = () -> animateLockIcons(false);
 
     private String bubble;
-    private int bubbleSide;
     private float bubbleAlpha;
     private ValueAnimator bubbleAnim;
 
@@ -178,10 +177,6 @@ final class PlayerOverlay extends View {
         clockPaint.setTextSize(13f * sp);
         clockPaint.setTypeface(medium);
         clockPaint.setTextAlign(Paint.Align.CENTER);
-        smallPaint.setColor(0xFFFFFFFF);
-        smallPaint.setTextSize(8.5f * sp);
-        smallPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        smallPaint.setTextAlign(Paint.Align.CENTER);
         bubblePaint.setColor(0xFFFFFFFF);
         bubblePaint.setTextSize(14f * sp);
         bubblePaint.setTypeface(medium);
@@ -261,11 +256,9 @@ final class PlayerOverlay extends View {
                     return true;
                 }
                 if (controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
-                if (e.getX() < cx - third) {
-                    seekWithFeedback(-10_000, -1);
-                } else if (e.getX() > cx + third) {
-                    seekWithFeedback(10_000, 1);
-                } else if (listener.isMagnified()) {
+                // The sides do nothing on a double-tap: moving through the video is the circle, not a skip.
+                if (Math.abs(e.getX() - cx) > third) return true;
+                if (listener.isMagnified()) {
                     listener.onMagnifyToggle(e.getX(), e.getY()); // magnified: the middle double-tap shows it whole again
                 } else {
                     listener.onToggleZoom();
@@ -345,9 +338,8 @@ final class PlayerOverlay extends View {
         listener.onControlsShown(show);
     }
 
-    void showBubble(String text, int side) {
+    void showBubble(String text) {
         bubble = text;
-        bubbleSide = side;
         if (bubbleAnim != null) bubbleAnim.cancel();
         bubbleAnim = ValueAnimator.ofFloat(1f, 1f, 0f);
         bubbleAnim.setDuration(1000);
@@ -358,10 +350,10 @@ final class PlayerOverlay extends View {
         bubbleAnim.start();
     }
 
-    void seekWithFeedback(int deltaMs, int side) {
+    void seekWithFeedback(int deltaMs) {
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
         listener.onSeekBy(deltaMs);
-        showBubble((deltaMs > 0 ? "+" : "−") + Math.abs(deltaMs / 1000) + " 秒", side);
+        showBubble((deltaMs > 0 ? "+" : "−") + Math.abs(deltaMs / 1000) + " 秒");
     }
 
     /** Bezel or back while locked: reveal the lock buttons so it is clear why nothing happens. */
@@ -387,11 +379,11 @@ final class PlayerOverlay extends View {
         if (lock) {
             setControlsShown(false);
             revealLockIcons();
-            showBubble("屏幕已锁定", 0);
+            showBubble("屏幕已锁定");
         } else {
             removeCallbacks(hideLockIcons);
             animateLockIcons(false);
-            showBubble("已解锁", 0);
+            showBubble("已解锁");
             setControlsShown(true);
         }
         listener.onLockChanged(lock);
@@ -427,9 +419,12 @@ final class PlayerOverlay extends View {
         lockAnim.start();
     }
 
-    /** The icon is small; the touch target is larger so it is still easy to hit. */
+    /**
+     * The icon is small, so the touch zone is the whole band above the clock (the clock is not a control,
+     * a tap on it must not lock the screen).
+     */
     private boolean onLockButton(float x, float y) {
-        return dist(x, y, cx, cy - lockOffset) <= lockR + 7 * dp; // stays clear of the clock below
+        return Math.abs(x - cx) <= 26 * dp && y <= cy - 65 * dp;
     }
 
     // ------------------------------------------------------------------ buttons
@@ -445,18 +440,7 @@ final class PlayerOverlay extends View {
             scheduleHide();
             return true;
         }
-        if (dist(x, y, cx - sideOffset, cy) <= sideR + 6 * dp) {
-            seekWithFeedback(-10_000, -1);
-            scheduleHide();
-            return true;
-        }
-        if (dist(x, y, cx + sideOffset, cy) <= sideR + 6 * dp) {
-            seekWithFeedback(10_000, 1);
-            scheduleHide();
-            return true;
-        }
-        if (x >= listPill.left - 8 * dp && x <= listPill.right + 8 * dp
-                && y >= listPill.top - 8 * dp && y <= listPill.bottom + 8 * dp) {
+        if (listTouch.contains(x, y)) {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             listener.onOpenList();
             return true;
@@ -473,12 +457,12 @@ final class PlayerOverlay extends View {
         radius = Math.min(w, h) / 2f;
         ringR = radius - 6.5f * dp;
         centerR = 28 * dp;
-        sideR = 19 * dp;
-        sideOffset = 52 * dp;
         lockR = 11 * dp;
         lockOffset = radius - 25 * dp; // single lock at the top, clear of the progress ring
         float pillY = cy + radius - 30 * dp;
         listPill.set(cx - 26 * dp, pillY - 13 * dp, cx + 26 * dp, pillY + 13 * dp);
+        // Down to the bezel, up only to just under the time readout (which is not a control).
+        listTouch.set(cx - 34 * dp, cy + 53 * dp, cx + 34 * dp, cy + radius);
     }
 
     @Override
@@ -687,7 +671,7 @@ final class PlayerOverlay extends View {
         listener.onDialEnd(dialTargetMs);
         long delta = dialTargetMs - dialStartMs;
         if (Math.abs(delta) >= 1000) {
-            showBubble((delta > 0 ? "快进 " : "后退 ") + format(Math.abs(delta)), 0);
+            showBubble((delta > 0 ? "快进 " : "后退 ") + format(Math.abs(delta)));
         }
         scheduleHide();
         invalidate();
@@ -739,20 +723,16 @@ final class PlayerOverlay extends View {
         glyphFill.setAlpha(a);
         if (playing) drawPause(c, cx, cy); else drawPlay(c, cx, cy);
 
-        button.setAlpha((int) (46 * shown));
-        c.drawCircle(cx - sideOffset, cy, sideR, button);
-        c.drawCircle(cx + sideOffset, cy, sideR, button);
-        glyphStroke.setAlpha(a);
-        smallPaint.setAlpha(a);
-        drawSkip(c, cx - sideOffset, cy, false);
-        drawSkip(c, cx + sideOffset, cy, true);
-
         drawLockButtons(c, shown, false);
 
         clockPaint.setAlpha(a);
         c.drawText(clockText, cx, cy - 53 * dp, clockPaint);
-        titlePaint.setAlpha(a);
-        c.drawText(titleShown, 0, titleShown.length(), cx, cy - 34 * dp, titlePaint);
+        // A feedback bubble takes the title's line: the title fades out as the bubble fades in, never overlapping it.
+        int titleA = (int) (a * (1f - bubbleAlpha));
+        if (titleA > 0) {
+            titlePaint.setAlpha(titleA);
+            c.drawText(titleShown, 0, titleShown.length(), cx, cy - 34 * dp, titlePaint);
+        }
         timePaint.setAlpha(a);
         c.drawText(format(position) + "  /  " + format(duration), cx, cy + 50 * dp, timePaint);
 
@@ -829,29 +809,6 @@ final class PlayerOverlay extends View {
         c.drawRoundRect(rect, r, r, glyphFill);
     }
 
-    /** Circular arrow with "10"; forward points clockwise, backward is mirrored. */
-    private void drawSkip(Canvas c, float x, float y, boolean forward) {
-        float r = 10f * dp;
-        c.save();
-        if (!forward) c.scale(-1f, 1f, x, y);
-        rect.set(x - r, y - r, x + r, y + r);
-        c.drawArc(rect, -60f, 300f, false, glyphStroke);
-        double th = Math.toRadians(-120.0);
-        float px = x + r * (float) Math.cos(th), py = y + r * (float) Math.sin(th);
-        float dx = (float) -Math.sin(th), dy = (float) Math.cos(th);
-        float nx = (float) Math.cos(th), ny = (float) Math.sin(th);
-        float head = 4f * dp;
-        path.reset();
-        path.moveTo(px + dx * head, py + dy * head);
-        path.lineTo(px + nx * head * 0.85f - dx * head * 0.3f, py + ny * head * 0.85f - dy * head * 0.3f);
-        path.lineTo(px - nx * head * 0.85f - dx * head * 0.3f, py - ny * head * 0.85f - dy * head * 0.3f);
-        path.close();
-        c.drawPath(path, glyphFill);
-        c.restore();
-        float baseline = y - (smallPaint.ascent() + smallPaint.descent()) / 2f;
-        c.drawText("10", x, baseline, smallPaint);
-    }
-
     private void drawListGlyph(Canvas c, float x, float y, int alpha) {
         glyphStroke.setAlpha(alpha);
         float w = 7f * dp, gap = 4.2f * dp;
@@ -880,17 +837,17 @@ final class PlayerOverlay extends View {
         glyphStroke.setStrokeWidth(sw);
     }
 
+    /** Feedback on the title's line, between the clock above and the play button below. */
     private void drawBubble(Canvas c) {
-        float bx = cx + bubbleSide * radius * 0.5f;
-        float by = bubbleSide == 0 ? cy + radius * 0.48f : cy;
+        float by = cy - 40 * dp;
         int a = (int) (255 * bubbleAlpha);
         float w = bubblePaint.measureText(bubble) / 2f + 12 * dp;
-        float h = 15 * dp;
-        rect.set(bx - w, by - h, bx + w, by + h);
+        float h = 11 * dp;
+        rect.set(cx - w, by - h, cx + w, by + h);
         scrim.setAlpha((int) (170 * bubbleAlpha));
         c.drawRoundRect(rect, h, h, scrim);
         bubblePaint.setAlpha(a);
-        c.drawText(bubble, bx, by - (bubblePaint.ascent() + bubblePaint.descent()) / 2f, bubblePaint);
+        c.drawText(bubble, cx, by - (bubblePaint.ascent() + bubblePaint.descent()) / 2f, bubblePaint);
     }
 
     static String format(long ms) {

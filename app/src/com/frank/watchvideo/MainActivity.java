@@ -657,7 +657,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             wantPlay = false;
             abandonFocus();
             overlay.setPlaying(false);
-            overlay.showBubble("无法播放此视频", 0);
+            overlay.showBubble("无法播放此视频");
             return true;
         });
         mp.setOnVideoSizeChangedListener((p, w, h) -> {
@@ -676,7 +676,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         wantPlay = false;
         abandonFocus(); // focus and the noisy receiver may still be held from the previous video
         overlay.setPlaying(false);
-        overlay.showBubble("无法打开此视频", 0);
+        overlay.showBubble("无法打开此视频");
     }
 
     /** Silences the current player at once and releases it on the media thread. */
@@ -886,7 +886,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         store.setZoom(mode);
         resetMagnify();
         layoutSurface();
-        overlay.showBubble(mode == Store.ZOOM_FILL ? "铺满屏幕" : "完整画面", 0);
+        overlay.showBubble(mode == Store.ZOOM_FILL ? "铺满屏幕" : "完整画面");
     }
 
     // ---------------------------------------------------------------- magnifying (a closer look at part of the picture)
@@ -911,7 +911,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     public void onMagnifyToggle(float x, float y) {
         if (isMagnified()) {
             resetMagnify();
-            overlay.showBubble("完整画面", 0);
+            overlay.showBubble("完整画面");
         } else {
             magnifyAround(2.5f, x, y);
         }
@@ -942,7 +942,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         applyMagnify();
         int tenths = Math.round(magnify * 10);
-        overlay.showBubble(magnify <= 1.01f ? "完整画面" : (tenths / 10) + "." + (tenths % 10) + "×", 0);
+        overlay.showBubble(magnify <= 1.01f ? "完整画面" : (tenths / 10) + "." + (tenths % 10) + "×");
     }
 
     private void resetMagnify() {
@@ -1079,7 +1079,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 int dir = rotaryAccum > 0 ? 1 : -1;
                 rotaryAccum = 0f;
                 overlay.setControlsShown(true);
-                overlay.seekWithFeedback(dir * ROTARY_STEP_MS, dir);
+                overlay.seekWithFeedback(dir * ROTARY_STEP_MS);
             }
             return true;
         }
