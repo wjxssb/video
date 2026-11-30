@@ -522,12 +522,7 @@ final class PlayerOverlay extends View {
         // doing ends cleanly and nothing is pressed.
         if (!palmTouch && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP
                 || action == MotionEvent.ACTION_POINTER_UP)) {
-            for (int i = 0; i < e.getPointerCount(); i++) {
-                if (e.getSize(i) > 0.45f) {
-                    rejectAsPalm(e);
-                    break;
-                }
-            }
+            if (isPalm(e)) rejectAsPalm(e);
         }
         if (pinching && !palmTouch) {
             scaler.onTouchEvent(e);
@@ -886,10 +881,13 @@ final class PlayerOverlay extends View {
         return Math.atan2(y - cy, x - cx);
     }
 
-    /** A palm, sleeve or wrist contact in any pointer: a large contact is never input, locked or not. */
+    /** A palm, sleeve or wrist contact in any pointer, batched history included: a large contact is never input. */
     private static boolean isPalm(MotionEvent e) {
-        for (int i = 0; i < e.getPointerCount(); i++) {
-            if (e.getSize(i) > 0.45f) return true;
+        for (int p = 0; p < e.getPointerCount(); p++) {
+            if (e.getSize(p) > 0.45f) return true;
+            for (int i = 0; i < e.getHistorySize(); i++) {
+                if (e.getHistoricalSize(p, i) > 0.45f) return true;
+            }
         }
         return false;
     }
