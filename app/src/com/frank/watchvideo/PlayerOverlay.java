@@ -469,11 +469,11 @@ final class PlayerOverlay extends View {
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (locked) {
-            // Unlocking is one finger's tap in the lock zone: it stays within the touch slop of where it went down, and
-            // no second finger touches. A swipe (even one that comes back) or a second finger is not an unlock.
+            // Unlocking is one finger's tap in the lock zone. It must begin while the lock icon shows, stay within the
+            // touch slop, be no palm and no long press, and no second finger may touch. Anything else only shows the icon.
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
-                    lockTapStart = onLockButton(e.getX(), e.getY());
+                    lockTapStart = onLockButton(e.getX(), e.getY()) && lockIcons > 0.5f && !isPalm(e);
                     lockDownX = e.getX();
                     lockDownY = e.getY();
                     break;
@@ -485,11 +485,12 @@ final class PlayerOverlay extends View {
                     for (int i = 0; i < e.getHistorySize(); i++) {
                         if (dist(e.getHistoricalX(i), e.getHistoricalY(i), lockDownX, lockDownY) > touchSlop) lockTapStart = false;
                     }
-                    if (dist(e.getX(), e.getY(), lockDownX, lockDownY) > touchSlop) lockTapStart = false;
+                    if (dist(e.getX(), e.getY(), lockDownX, lockDownY) > touchSlop || isPalm(e)) lockTapStart = false;
                     break;
                 case MotionEvent.ACTION_UP:
-                    boolean tap = lockTapStart && lockIcons > 0.5f
-                            && dist(e.getX(), e.getY(), lockDownX, lockDownY) <= touchSlop;
+                    boolean tap = lockTapStart && !isPalm(e)
+                            && dist(e.getX(), e.getY(), lockDownX, lockDownY) <= touchSlop
+                            && e.getEventTime() - e.getDownTime() <= ViewConfiguration.getLongPressTimeout();
                     if (tap) setLocked(false);
                     else revealLockIcons();
                     lockTapStart = false;
@@ -883,6 +884,14 @@ final class PlayerOverlay extends View {
 
     private double angleOf(float x, float y) {
         return Math.atan2(y - cy, x - cx);
+    }
+
+    /** A palm, sleeve or wrist contact in any pointer: a large contact is never input, locked or not. */
+    private static boolean isPalm(MotionEvent e) {
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (e.getSize(i) > 0.45f) return true;
+        }
+        return false;
     }
 
     private static float dist(float x1, float y1, float x2, float y2) {
