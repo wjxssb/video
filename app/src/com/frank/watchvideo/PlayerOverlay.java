@@ -111,7 +111,7 @@ final class PlayerOverlay extends View {
     private String clockText = "";
     private long position, duration;
     private boolean tapHandled;
-    /** The current tap went down in the middle column while magnified (see middleWhileMagnified). */
+    /** The current tap went down in the middle column, the double-tap zone (see inMiddle). */
     private boolean downMiddle;
 
     private boolean tracking, dialing;
@@ -130,6 +130,9 @@ final class PlayerOverlay extends View {
     private final android.view.ScaleGestureDetector scaler;
 
     private boolean locked;
+    /** Locked: the touch went down in the lock zone, and where; an unlock is a tap, not a swipe. */
+    private boolean lockTapStart;
+    private float lockDownX, lockDownY;
     private float lockIcons;
     private ValueAnimator lockAnim;
     private final Runnable hideLockIcons = () -> animateLockIcons(false);
@@ -219,14 +222,14 @@ final class PlayerOverlay extends View {
             @Override
             public boolean onDown(MotionEvent e) {
                 // Where the tap went down decides how it is taken, the same way as double-taps are (their down).
-                downMiddle = middleWhileMagnified(e);
+                downMiddle = inMiddle(e);
                 return true;
             }
 
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                // Magnified, a tap in the middle column may be the first half of "show it whole" (double-tap): its
-                // control (play, list, lock) waits until the tap is confirmed as single.
+                // A tap in the middle column may be the first half of a double-tap (fit/fill, or the whole picture when
+                // magnified): its control (play, list, lock) waits until the tap is confirmed as single.
                 if (downMiddle) {
                     tapHandled = false;
                     return false;
@@ -241,28 +244,25 @@ final class PlayerOverlay extends View {
                     tapHandled = false;
                     return true;
                 }
-                if (middleWhileMagnified(e) && controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
+                if (inMiddle(e) && controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
                 setControlsShown(!controlsShown);
                 return true;
             }
 
             @Override
             public boolean onDoubleTap(MotionEvent e) {
-                float third = radius / 3f;
-                // Magnified, a double-tap in the middle always shows the whole picture again. If its first tap pressed
-                // a control, the second presses it again (a double-tap on a control has always been two presses).
-                if (middleWhileMagnified(e)) {
-                    listener.onMagnifyToggle(e.getX(), e.getY()); // nothing else: its taps pressed no control
-                    return true;
+                // The middle column is the double-tap zone: fit/fill, or the whole picture when magnified. Its taps pressed
+                // no control (their single tap waits for confirmation), so nothing is pressed here.
+                if (inMiddle(e)) {
+                    if (listener.isMagnified()) {
+                        listener.onMagnifyToggle(e.getX(), e.getY()); // magnified: the whole picture again
+                    } else {
+                        listener.onToggleZoom();
+                    }
+                } else if (controlsShown) {
+                    pressButtonAt(e.getX(), e.getY()); // a control at the edge of the middle column keeps its double press
                 }
-                if (controlsShown && pressButtonAt(e.getX(), e.getY())) return true;
                 // The sides do nothing on a double-tap: moving through the video is the circle, not a skip.
-                if (Math.abs(e.getX() - cx) > third) return true;
-                if (listener.isMagnified()) {
-                    listener.onMagnifyToggle(e.getX(), e.getY()); // magnified: the middle double-tap shows it whole again
-                } else {
-                    listener.onToggleZoom();
-                }
                 return true;
             }
 
@@ -469,8 +469,14 @@ final class PlayerOverlay extends View {
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (locked) {
-            if (action == MotionEvent.ACTION_UP) {
-                if (lockIcons > 0.5f && onLockButton(e.getX(), e.getY())) setLocked(false);
+            // Unlocking is a tap that starts and ends in the lock zone: a swipe that ends there does nothing.
+            if (action == MotionEvent.ACTION_DOWN) {
+                lockTapStart = onLockButton(e.getX(), e.getY());
+                lockDownX = e.getX();
+                lockDownY = e.getY();
+            } else if (action == MotionEvent.ACTION_UP) {
+                boolean tap = lockTapStart && dist(e.getX(), e.getY(), lockDownX, lockDownY) <= touchSlop;
+                if (tap && lockIcons > 0.5f) setLocked(false);
                 else revealLockIcons();
             }
             return true;
@@ -590,9 +596,9 @@ final class PlayerOverlay extends View {
 
     private float panDownX, panDownY;
 
-    /** A tap in the middle column while the picture is magnified (where a double-tap shows it whole). */
-    private boolean middleWhileMagnified(MotionEvent e) {
-        return listener.isMagnified() && Math.abs(e.getX() - cx) <= radius / 3f;
+    /** A tap in the middle column: where a double-tap changes the picture (fit/fill, or the whole picture when magnified). */
+    private boolean inMiddle(MotionEvent e) {
+        return Math.abs(e.getX() - cx) <= radius / 3f;
     }
 
     /** The touch became a palm: a pinch is reset, a seek circle is finished where it stands, nothing else acts. */
