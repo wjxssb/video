@@ -469,15 +469,33 @@ final class PlayerOverlay extends View {
     public boolean onTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
         if (locked) {
-            // Unlocking is a tap that starts and ends in the lock zone: a swipe that ends there does nothing.
-            if (action == MotionEvent.ACTION_DOWN) {
-                lockTapStart = onLockButton(e.getX(), e.getY());
-                lockDownX = e.getX();
-                lockDownY = e.getY();
-            } else if (action == MotionEvent.ACTION_UP) {
-                boolean tap = lockTapStart && dist(e.getX(), e.getY(), lockDownX, lockDownY) <= touchSlop;
-                if (tap && lockIcons > 0.5f) setLocked(false);
-                else revealLockIcons();
+            // Unlocking is one finger's tap in the lock zone: it stays within the touch slop of where it went down, and
+            // no second finger touches. A swipe (even one that comes back) or a second finger is not an unlock.
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    lockTapStart = onLockButton(e.getX(), e.getY());
+                    lockDownX = e.getX();
+                    lockDownY = e.getY();
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    lockTapStart = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    for (int i = 0; i < e.getHistorySize(); i++) {
+                        if (dist(e.getHistoricalX(i), e.getHistoricalY(i), lockDownX, lockDownY) > touchSlop) lockTapStart = false;
+                    }
+                    if (dist(e.getX(), e.getY(), lockDownX, lockDownY) > touchSlop) lockTapStart = false;
+                    break;
+                case MotionEvent.ACTION_UP:
+                    boolean tap = lockTapStart && lockIcons > 0.5f
+                            && dist(e.getX(), e.getY(), lockDownX, lockDownY) <= touchSlop;
+                    if (tap) setLocked(false);
+                    else revealLockIcons();
+                    lockTapStart = false;
+                    break;
+                default:
+                    break;
             }
             return true;
         }
